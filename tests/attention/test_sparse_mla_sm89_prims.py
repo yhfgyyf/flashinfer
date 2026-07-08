@@ -43,3 +43,22 @@ def test_sm89_mbarrier_full_counts_match_io_threads() -> None:
     assert "DSV3_2_IO_THREADS" in dsv3_2
     assert "DSV4_IO_THREADS" in dsv4
     assert "SPARSE_MLA_USE_SM89_PRIMS ? IO_THREADS : 1" in prefill
+
+
+def test_sm89_prefill_excludes_setmaxnreg() -> None:
+    prefill = (_SPARSE_MLA_ROOT / "prefill_kernel.cuh").read_text()
+
+    assert prefill.count("setmaxnreg.") == 4
+    assert prefill.count("#if !SPARSE_MLA_USE_SM89_PRIMS") >= 4
+
+
+def test_decode_smem_budget_includes_static_smem() -> None:
+    dsv3_2_host = (
+        _SPARSE_MLA_ROOT.parents[3] / "csrc/sparse_mla_sm120_decode_dsv3_2.cu"
+    ).read_text()
+    dsv4_host = (
+        _SPARSE_MLA_ROOT.parents[3] / "csrc/sparse_mla_sm120_decode_dsv4.cu"
+    ).read_text()
+
+    assert "DYN_SMEM_BYTES + HPB * DSV3_2_BI * (int)sizeof(bf16) <= 101376" in dsv3_2_host
+    assert "DYN_SMEM_BYTES + HPB * DSV4_BI * (int)sizeof(bf16) <= 101376" in dsv4_host

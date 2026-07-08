@@ -61,6 +61,8 @@ static bool launch_decode_dsv4_impl(const bf16* Q, const uint8_t* KV_cache, cons
       + 2 * DSV4_N_WARPS * HPB * (int)sizeof(float)                   // sm_reduce
       + N_V_CHUNKS_LAUNCH * HPB * (int)sizeof(float)                  // sm_w_head_sc
       + 2 * HPB * (DSV4_BI + 16);                                     // sm_w_fp8 ×2 (vc parity)
+  static_assert(DYN_SMEM_BYTES + HPB * DSV4_BI * (int)sizeof(bf16) <= 101376,
+                "decode-dsv4 smem exceeds 99KB per-block limit");
 
   auto kernel = sparse_mla_decode_dsv4_kernel<MT, NUM_HEADS, TOPK, PAGE_BLOCK_SIZE>;
   CUDA_CHECK_BOOL(

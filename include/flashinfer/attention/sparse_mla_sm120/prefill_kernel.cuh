@@ -124,7 +124,9 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 1)
 
   // ── IO warps ────────────────────────────────────────────────────
   if (wy == 2) {
+#if !SPARSE_MLA_USE_SM89_PRIMS
     asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(32));
+#endif
 
     const int io_tid = threadIdx.x - N_MATH_WARPS * 32;
     const int32_t* idx_base = indices + (size_t)s_i * TOPK;
@@ -159,7 +161,9 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 1)
 
     // ── Math warps ──────────────────────────────────────────────────
   } else {
+#if !SPARSE_MLA_USE_SM89_PRIMS
     asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" ::"n"(232));
+#endif
 
     const int lane = threadIdx.x & 31;
     const int mwarp = warp_rank;
@@ -732,7 +736,9 @@ __device__ __forceinline__ void prefill_mg_impl(
 
   // ── IO warps ────────────────────────────────────────────────────
   if (wy == 2) {
+#if !SPARSE_MLA_USE_SM89_PRIMS
     asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(32));
+#endif
 
     const int io_tid = threadIdx.x - N_MATH_WARPS * 32;
     const int32_t* idx_base = indices + (size_t)s_i * TOPK;
@@ -828,7 +834,9 @@ __device__ __forceinline__ void prefill_mg_impl(
 
     // ── Math warps ──────────────────────────────────────────────────
   } else {
+#if !SPARSE_MLA_USE_SM89_PRIMS
     asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" ::"n"(232));
+#endif
 
     const int lane = threadIdx.x & 31;
     const int mwarp = warp_rank;
