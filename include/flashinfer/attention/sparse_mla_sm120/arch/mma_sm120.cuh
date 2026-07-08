@@ -62,6 +62,13 @@ __device__ __forceinline__ MmaFp8Result mma_fp8_m16n8k32(uint32_t a0, uint32_t a
 __device__ __forceinline__ MmaFp8Result mma_fp8_block_scaled_m16n8k32(
     uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3, uint32_t b0, uint32_t b1, float c0,
     float c1, float c2, float c3, uint8_t scale_a, uint8_t scale_b) {
+#if SPARSE_MLA_USE_SM89_PRIMS
+  MmaFp8Result mma = mma_fp8_m16n8k32(a0, a1, a2, a3, b0, b1, 0.f, 0.f, 0.f, 0.f);
+  const int scale_exp = static_cast<int>(scale_a) + static_cast<int>(scale_b) - 127;
+  const float scale = __uint_as_float(static_cast<uint32_t>(scale_exp) << 23);
+  return MmaFp8Result{fmaf(mma.d0, scale, c0), fmaf(mma.d1, scale, c1),
+                      fmaf(mma.d2, scale, c2), fmaf(mma.d3, scale, c3)};
+#else
   MmaFp8Result r;
   asm volatile(
       "mma.sync.aligned.kind::mxf8f6f4.block_scale.scale_vec::1X.m16n8k32"
@@ -74,6 +81,7 @@ __device__ __forceinline__ MmaFp8Result mma_fp8_block_scaled_m16n8k32(
         "n"(static_cast<uint16_t>(0)), "r"(static_cast<uint32_t>(scale_b)),
         "n"(static_cast<uint16_t>(0)), "n"(static_cast<uint16_t>(0)));
   return r;
+#endif
 }
 
 __device__ __forceinline__ MmaBf16Result mma_bf16_m16n8k16(uint32_t a0, uint32_t a1, uint32_t a2,
