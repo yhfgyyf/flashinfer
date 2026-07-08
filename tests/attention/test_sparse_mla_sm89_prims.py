@@ -29,10 +29,12 @@ def test_block_scaled_mma_has_sm89_software_scale_branch() -> None:
 def test_sm89_async_copy_tracks_completion_with_mbarrier_noinc() -> None:
     cp_async = (_SPARSE_MLA_ROOT / "arch/cp_async.cuh").read_text()
     kv_io = (_SPARSE_MLA_ROOT / "common/kv_cache_io.cuh").read_text()
+    barrier = (_SPARSE_MLA_ROOT / "arch/barrier.cuh").read_text()
 
     assert "cp.async.mbarrier.arrive.noinc" in cp_async
     assert "#if SPARSE_MLA_USE_SM89_PRIMS" in cp_async
     assert "cp_async_mbarrier_arrive_noinc(mbar)" in kv_io
+    assert "mbarrier.test_wait.parity.shared.b64" in barrier
 
 
 def test_sm89_mbarrier_full_counts_match_io_threads() -> None:

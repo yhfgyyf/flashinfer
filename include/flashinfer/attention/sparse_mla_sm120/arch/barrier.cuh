@@ -78,6 +78,15 @@ __device__ __forceinline__ void mbarrier_wait_parity(uint64_t* mbar, uint32_t ph
   uint32_t addr = static_cast<uint32_t>(__cvta_generic_to_shared(mbar));
   uint32_t done = 0;
   while (!done) {
+#if SPARSE_MLA_USE_SM89_PRIMS
+    asm volatile(
+        "{\n .reg .pred p;\n"
+        " mbarrier.test_wait.parity.shared.b64 p, [%1], %2;\n"
+        " selp.u32 %0, 1, 0, p;\n"
+        "}\n"
+        : "=r"(done)
+        : "r"(addr), "r"(phase));
+#else
     asm volatile(
         "{\n .reg .pred p;\n"
         " mbarrier.try_wait.parity.shared::cta.b64 p, [%1], %2;\n"
@@ -85,5 +94,6 @@ __device__ __forceinline__ void mbarrier_wait_parity(uint64_t* mbar, uint32_t ph
         "}\n"
         : "=r"(done)
         : "r"(addr), "r"(phase));
+#endif
   }
 }
