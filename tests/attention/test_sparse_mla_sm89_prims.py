@@ -24,3 +24,22 @@ def test_block_scaled_mma_has_sm89_software_scale_branch() -> None:
     assert "#if SPARSE_MLA_USE_SM89_PRIMS" in mma
     assert "mma_fp8_m16n8k32" in mma
     assert "fmaf" in mma
+
+
+def test_sm89_async_copy_tracks_completion_with_mbarrier_noinc() -> None:
+    cp_async = (_SPARSE_MLA_ROOT / "arch/cp_async.cuh").read_text()
+    kv_io = (_SPARSE_MLA_ROOT / "common/kv_cache_io.cuh").read_text()
+
+    assert "cp.async.mbarrier.arrive.noinc" in cp_async
+    assert "#if SPARSE_MLA_USE_SM89_PRIMS" in cp_async
+    assert "cp_async_mbarrier_arrive_noinc(mbar)" in kv_io
+
+
+def test_sm89_mbarrier_full_counts_match_io_threads() -> None:
+    dsv3_2 = (_SPARSE_MLA_ROOT / "decode_dsv3_2_kernel.cuh").read_text()
+    dsv4 = (_SPARSE_MLA_ROOT / "decode_dsv4_kernel.cuh").read_text()
+    prefill = (_SPARSE_MLA_ROOT / "prefill_kernel.cuh").read_text()
+
+    assert "DSV3_2_IO_THREADS" in dsv3_2
+    assert "DSV4_IO_THREADS" in dsv4
+    assert "SPARSE_MLA_USE_SM89_PRIMS ? IO_THREADS : 1" in prefill

@@ -117,8 +117,8 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 1)
   auto sm = SmemPtrs<MT, CM>::init(smem_raw);
 
   if (threadIdx.x == 0) {
-    mbarrier_init(sm.mbar_kv + 0, 1);
-    mbarrier_init(sm.mbar_kv + 1, 1);
+    mbarrier_init(sm.mbar_kv + 0, SPARSE_MLA_USE_SM89_PRIMS ? IO_THREADS : 1);
+    mbarrier_init(sm.mbar_kv + 1, SPARSE_MLA_USE_SM89_PRIMS ? IO_THREADS : 1);
   }
   bar_sync_t<3, BLOCK_THREADS>();
 
@@ -725,8 +725,8 @@ __device__ __forceinline__ void prefill_mg_impl(
   auto sm = SMG::init(smem_raw);
 
   if (threadIdx.x == 0) {
-    mbarrier_init(sm.mbar_kv(0), 1);
-    mbarrier_init(sm.mbar_kv(1), 1);
+    mbarrier_init(sm.mbar_kv(0), SPARSE_MLA_USE_SM89_PRIMS ? IO_THREADS : 1);
+    mbarrier_init(sm.mbar_kv(1), SPARSE_MLA_USE_SM89_PRIMS ? IO_THREADS : 1);
   }
   bar_sync_t<3, BLOCK_THREADS>();
 
