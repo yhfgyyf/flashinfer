@@ -399,7 +399,7 @@ def get_sparse_mla_sm120_module():
     return SimpleNamespace(paged_attention=_paged_attention)
 
 
-@supported_compute_capability([120, 121])
+@supported_compute_capability([89, 120, 121])
 def _sparse_mla_sm120_paged_attention(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -540,7 +540,7 @@ class _SparseMLAPagedAttentionRunner:
     >>> runner.run(q, kv_cache, indices, output, sm_scale=...)
     """
 
-    @supported_compute_capability([120, 121])
+    @supported_compute_capability([89, 120, 121])
     def __init__(
         self,
         max_num_tokens: Optional[int] = None,
@@ -1094,7 +1094,7 @@ def _decode_dsv4_maybe_load_cache() -> None:
         pass
 
 
-@supported_compute_capability([120, 121])
+@supported_compute_capability([89, 120, 121])
 def sparse_mla_sm120_decode_dsv3_2(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -1187,7 +1187,7 @@ def sparse_mla_sm120_decode_dsv3_2(
     return output
 
 
-@supported_compute_capability([120, 121])
+@supported_compute_capability([89, 120, 121])
 def sparse_mla_sm120_decode_dsv4(
     q: torch.Tensor,
     kv_cache: torch.Tensor,
