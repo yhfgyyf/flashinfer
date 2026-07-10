@@ -358,9 +358,13 @@ def _trtllm_batch_decode_sparse_mla_sm120(
     return_lse: bool,
     kv_scale_format: str,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-    if not is_sm12x_supported(query.device):
+    if not (
+        is_sm12x_supported(query.device)
+        or get_compute_capability(query.device) == (8, 9)
+    ):
         raise ValueError(
-            "SM120 sparse MLA requires SM120a (CUDA >= 12.8) or SM121a (CUDA >= 13.0)"
+            "SM120 sparse MLA requires SM89, SM120a (CUDA >= 12.8), "
+            "or SM121a (CUDA >= 13.0)"
         )
     if query.ndim != 4:
         raise ValueError(f"Expected query.ndim == 4, got {query.ndim}")
@@ -1010,13 +1014,14 @@ def _check_dsv4_sparse_mla_inputs(
 
 def _resolve_dsv4_sparse_mla_backend(device: torch.device) -> str:
     cc = get_compute_capability(device)
-    if cc[0] == 12:
+    if cc[0] == 12 or cc == (8, 9):
         return "sparse"
     if cc[0] == 10:
         return "trtllm-gen"
     raise ValueError(
         "trtllm_batch_decode_sparse_mla_dsv4 supports SM100/SM103 via "
-        f"TRTLLM-GEN or SM120/SM121 via sparse backend, got SM{cc[0]}{cc[1]}"
+        "TRTLLM-GEN or SM89/SM120/SM121 via sparse backend, "
+        f"got SM{cc[0]}{cc[1]}"
     )
 
 

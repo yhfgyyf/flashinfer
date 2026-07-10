@@ -72,6 +72,7 @@ _BI = 64  # KV partition tile size in candidates (BLOCK_SIZE_N)
 # Decode/prefill cutoff: num_tokens > _DECODE_MAX_TOKENS routes to the
 # prefill orchestrator; otherwise to the standalone decode kernels.
 _DECODE_MAX_TOKENS = 64
+_PREFILL_MIN_TOKENS = _DECODE_MAX_TOKENS + 1
 
 # decode-dsv4 instantiation set. Shapes outside this table fall through to
 # decode-dsv3_2 / prefill. NH=8 is the small-TP corner case; the kernel pads
@@ -286,6 +287,21 @@ def _decode_scratch_views(
     )
 
 
+def _pad_first_dim(
+    tensor: Optional[torch.Tensor],
+    target_size: int,
+    *,
+    fill_value: int | float = 0,
+) -> Optional[torch.Tensor]:
+    if tensor is None or tensor.size(0) >= target_size:
+        return tensor
+    pad_shape = (target_size - tensor.size(0), *tensor.shape[1:])
+    padding = torch.full(
+        pad_shape, fill_value, dtype=tensor.dtype, device=tensor.device
+    )
+    return torch.cat((tensor, padding), dim=0)
+
+
 @functools.cache
 def get_sparse_mla_sm120_module():
     """Build and cache the sparse-MLA SM120 module + bound custom op."""
@@ -375,6 +391,44 @@ def get_sparse_mla_sm120_module():
                 attn_sink=attn_sink,
                 model_type=model_type,
             )
+            return
+
+        if num_tokens <= _DECODE_MAX_TOKENS:
+            q_padded = _pad_first_dim(q, _PREFILL_MIN_TOKENS)
+            indices_padded = _pad_first_dim(indices, _PREFILL_MIN_TOKENS)
+            topk_length_padded = _pad_first_dim(
+                topk_length, _PREFILL_MIN_TOKENS, fill_value=1
+            )
+            extra_indices_padded = _pad_first_dim(extra_indices, _PREFILL_MIN_TOKENS)
+            extra_topk_length_padded = _pad_first_dim(
+                extra_topk_length, _PREFILL_MIN_TOKENS, fill_value=1
+            )
+            output_padded = torch.empty(
+                (_PREFILL_MIN_TOKENS, *output.shape[1:]),
+                dtype=output.dtype,
+                device=output.device,
+            )
+            out_lse_padded = torch.empty(
+                (_PREFILL_MIN_TOKENS, *out_lse.shape[1:]),
+                dtype=out_lse.dtype,
+                device=out_lse.device,
+            )
+            module.sparse_mla_sm120_paged_attention(
+                q_padded,
+                kv_cache,
+                indices_padded,
+                output_padded,
+                out_lse_padded,
+                sm_scale,
+                model_type,
+                topk_length_padded,
+                attn_sink,
+                extra_kv_cache,
+                extra_indices_padded,
+                extra_topk_length_padded,
+            )
+            output.copy_(output_padded[:num_tokens])
+            out_lse.copy_(out_lse_padded[:num_tokens])
             return
 
         module.sparse_mla_sm120_paged_attention(
@@ -1228,8 +1282,8 @@ def sparse_mla_sm120_decode_dsv4(
     kv_cache : torch.Tensor
         Paged FP8 cache, shape ``[num_blocks, page_bytes]`` uint8.
     indices : torch.Tensor
-        ``[T, topk]`` int32. ``topk`` must be one of {128, 512, 1024}; ``-1``
-        marks invalid slots.
+        ``[T, topk]`` int32. ``topk`` must be one of {128, 256, 512, 1024};
+        ``-1`` marks invalid slots.
     mid_out : torch.Tensor
         Scratch, ``[T, num_heads, num_splits, d_v]`` bf16. ``num_splits =
         ceil(topk / 64) + ceil(extra_topk / 64)``.

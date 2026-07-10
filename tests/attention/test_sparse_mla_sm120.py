@@ -479,6 +479,156 @@ def test_sparse_mla_sm120_decode_dsv4_public_api() -> None:
         )
 
 
+@pytest.mark.parametrize("num_tokens", [24, 128])
+def test_sparse_mla_sm120_dsv4_pbs256_uses_prefill_path(num_tokens: int) -> None:
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    num_heads, topk = 64, 128
+    d_qk, d_v = 512, 512
+    page_block_size = 256
+    num_blocks = 16
+    s_kv = num_blocks * page_block_size
+
+    kv_bf16 = (
+        torch.randn(
+            num_blocks, page_block_size, 1, d_qk, device=device, dtype=torch.bfloat16
+        )
+        / 10.0
+    ).clamp(-1, 1)
+    kv_packed = quantize_kv_dsv4(kv_bf16)
+    kv_dequant = dequantize_kv_dsv4(kv_packed)
+
+    q = (
+        torch.randn(num_tokens, num_heads, d_qk, device=device, dtype=torch.bfloat16)
+        / 10.0
+    ).clamp(-1, 1)
+    indices = torch.randint(
+        0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
+    )
+    sm_scale = d_qk**-0.5
+    ref_out, _ = _ref_sparse_attn(q, kv_dequant, indices, sm_scale, d_v)
+
+    out = flashinfer.mla.trtllm_batch_decode_sparse_mla_dsv4(
+        query=q.unsqueeze(1),
+        swa_kv_cache=kv_packed,
+        workspace_buffer=torch.empty(1, dtype=torch.int8, device=device),
+        sparse_indices=indices,
+        swa_topk_lens=torch.full((num_tokens,), topk, device=device, dtype=torch.int32),
+        bmm1_scale=sm_scale,
+        kv_layout="NHD",
+    )
+
+    torch.testing.assert_close(out.squeeze(1), ref_out, atol=5e-2, rtol=5e-2)
+
+
+def test_sparse_mla_sm120_dsv4_topk256_uses_prefill_path() -> None:
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    num_tokens, num_heads, topk = 24, 16, 256
+    d_qk, d_v = 512, 512
+    page_block_size = 64
+    num_blocks = 16
+    s_kv = num_blocks * page_block_size
+
+    kv_bf16 = (
+        torch.randn(
+            num_blocks, page_block_size, 1, d_qk, device=device, dtype=torch.bfloat16
+        )
+        / 10.0
+    ).clamp(-1, 1)
+    kv_packed = quantize_kv_dsv4(kv_bf16)
+    kv_dequant = dequantize_kv_dsv4(kv_packed)
+
+    q = (
+        torch.randn(num_tokens, num_heads, d_qk, device=device, dtype=torch.bfloat16)
+        / 10.0
+    ).clamp(-1, 1)
+    indices = torch.randint(
+        0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
+    )
+    sm_scale = d_qk**-0.5
+    ref_out, _ = _ref_sparse_attn(q, kv_dequant, indices, sm_scale, d_v)
+
+    out = flashinfer.mla.trtllm_batch_decode_sparse_mla_dsv4(
+        query=q.unsqueeze(1),
+        swa_kv_cache=kv_packed,
+        workspace_buffer=torch.empty(1, dtype=torch.int8, device=device),
+        sparse_indices=indices,
+        swa_topk_lens=torch.full((num_tokens,), topk, device=device, dtype=torch.int32),
+        bmm1_scale=sm_scale,
+        kv_layout="NHD",
+    )
+
+    torch.testing.assert_close(out.squeeze(1), ref_out, atol=5e-2, rtol=5e-2)
+
+
+def test_sparse_mla_sm120_dsv4_dual_small_tokens_prefill_pbs256() -> None:
+    torch.manual_seed(0)
+    device = torch.device("cuda")
+    num_tokens, num_heads = 24, 64
+    topk, extra_topk = 128, 128
+    d_qk, d_v = 512, 512
+    main_pbs, extra_pbs = 256, 2
+    main_num_blocks = 16
+    extra_num_blocks = (extra_topk + extra_pbs - 1) // extra_pbs
+    main_s_kv = main_num_blocks * main_pbs
+    extra_s_kv = extra_num_blocks * extra_pbs
+
+    main_bf16 = (
+        torch.randn(
+            main_num_blocks, main_pbs, 1, d_qk, device=device, dtype=torch.bfloat16
+        )
+        / 10.0
+    ).clamp(-1, 1)
+    extra_bf16 = (
+        torch.randn(
+            extra_num_blocks, extra_pbs, 1, d_qk, device=device, dtype=torch.bfloat16
+        )
+        / 10.0
+    ).clamp(-1, 1)
+    main_packed = quantize_kv_dsv4(main_bf16)
+    extra_packed = quantize_kv_dsv4(extra_bf16)
+    main_dequant = dequantize_kv_dsv4(main_packed)
+    extra_dequant = dequantize_kv_dsv4(extra_packed)
+
+    q = (
+        torch.randn(num_tokens, num_heads, d_qk, device=device, dtype=torch.bfloat16)
+        / 10.0
+    ).clamp(-1, 1)
+    main_idx = torch.randint(
+        0, main_s_kv, (num_tokens, topk), device=device, dtype=torch.int32
+    )
+    extra_idx = torch.randint(
+        0, extra_s_kv, (num_tokens, extra_topk), device=device, dtype=torch.int32
+    )
+
+    sm_scale = d_qk**-0.5
+    virtual_kv = torch.cat(
+        [main_dequant.reshape(-1, d_qk), extra_dequant.reshape(-1, d_qk)], dim=0
+    ).reshape(-1, 1, 1, d_qk)
+    virtual_idx = torch.cat(
+        [main_idx, torch.where(extra_idx < 0, extra_idx, extra_idx + main_s_kv)], dim=-1
+    )
+    ref_out, _ = _ref_sparse_attn(q, virtual_kv, virtual_idx, sm_scale, d_v)
+
+    out = flashinfer.mla.trtllm_batch_decode_sparse_mla_dsv4(
+        query=q.unsqueeze(1),
+        swa_kv_cache=main_packed,
+        workspace_buffer=torch.empty(1, dtype=torch.int8, device=device),
+        sparse_indices=main_idx,
+        compressed_kv_cache=extra_packed,
+        swa_topk_lens=torch.full((num_tokens,), topk, dtype=torch.int32, device=device),
+        extra_sparse_indices=extra_idx,
+        extra_sparse_topk_lens=torch.full(
+            (num_tokens,), extra_topk, dtype=torch.int32, device=device
+        ),
+        bmm1_scale=sm_scale,
+        kv_layout="NHD",
+    )
+
+    torch.testing.assert_close(out.squeeze(1), ref_out, atol=5e-2, rtol=5e-2)
+
+
 def test_sparse_mla_sm120_decode_dsv4_dual_large_extra_topk() -> None:
     """DSv4 dual-cache decode handles large compressed top-k."""
     torch.manual_seed(0)
