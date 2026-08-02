@@ -480,7 +480,7 @@ def test_sparse_mla_sm120_decode_dsv4_public_api() -> None:
 
 
 @pytest.mark.parametrize("num_tokens", [24, 128])
-def test_sparse_mla_sm120_dsv4_pbs256_uses_prefill_path(num_tokens: int) -> None:
+def test_sparse_mla_sm120_dsv4_pbs256(num_tokens: int) -> None:
     torch.manual_seed(0)
     device = torch.device("cuda")
     num_heads, topk = 64, 128

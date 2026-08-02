@@ -96,7 +96,7 @@ _DECODE_DSV4_DISPATCH = frozenset(
         (128, 1024),
     }
 )
-_DECODE_DSV4_PAGE_BLOCK_SIZE = 64
+_DECODE_DSV4_PAGE_BLOCK_SIZES = frozenset({64, 256})
 
 # decode-dsv3_2 instantiation set.
 _DECODE_DSV3_2_DISPATCH = frozenset(
@@ -246,7 +246,7 @@ def _decode_dsv4_dispatchable(
     return (
         num_tokens <= _DECODE_MAX_TOKENS
         and d_qk == 512
-        and page_block_size == _DECODE_DSV4_PAGE_BLOCK_SIZE
+        and page_block_size in _DECODE_DSV4_PAGE_BLOCK_SIZES
         and (num_heads, topk) in _DECODE_DSV4_DISPATCH
     )
 
@@ -339,7 +339,7 @@ def get_sparse_mla_sm120_module():
         extra_topk = int(extra_indices.size(-1)) if extra_indices is not None else 0
         if (
             model_type == _MODEL_TYPE_DSV4
-            and kv_pbs == _DECODE_DSV4_PAGE_BLOCK_SIZE
+            and kv_pbs in _DECODE_DSV4_PAGE_BLOCK_SIZES
             and _decode_dsv4_dispatchable(
                 num_tokens, num_heads, topk, d_qk, kv_pbs, extra_topk
             )
@@ -536,7 +536,8 @@ def _sparse_mla_sm120_paged_attention(
 
     Notes
     -----
-    Requires SM120a / SM121a (block-scaled MXFP8 MMA + cp.async.bulk TMA).
+    Supports SM89 through software-scaled FP8 MMA and SM120a / SM121a through
+    block-scaled MXFP8 MMA with cp.async.bulk TMA.
     """
     _require_d_v_512(d_v)
     _check_last_dim_512(output, "output")
