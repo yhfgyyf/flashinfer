@@ -65,6 +65,8 @@ static bool launch_decode_dsv3_2_impl(const bf16* Q, const uint8_t* KV_cache,
       + 2 * DSV3_2_N_WARPS * HPB * (int)sizeof(float)                     // sm_reduce
       + N_V_CHUNKS_LAUNCH * HPB * (int)sizeof(float)                      // sm_w_head_sc
       + 2 * HPB * (DSV3_2_BI + 16);                                       // sm_w_fp8 ×2
+  static_assert(DYN_SMEM_BYTES + HPB * DSV3_2_BI * (int)sizeof(bf16) <= 101376,
+                "decode-dsv3_2 smem exceeds 99KB per-block limit");
 
   auto kernel = sparse_mla_decode_dsv3_2_kernel<MT, NUM_HEADS, TOPK, 64>;
   DSV3_2_CUDA_CHECK(

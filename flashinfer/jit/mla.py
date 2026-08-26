@@ -14,8 +14,29 @@ See the License for the specific language governing permissions and
 limitations under the License.
 """
 
+import os
+
 from . import env as jit_env
 from .core import JitSpec, gen_jit_spec, current_compilation_context
+
+
+_SPARSE_MLA_FORCE_SM89_PRIMS_ENV = "FLASHINFER_SPARSE_MLA_FORCE_SM89_PRIMS"
+
+
+def _sparse_mla_nvcc_flags() -> list[str]:
+    supported_cuda_archs = [
+        (major, minor)
+        for major, minor in current_compilation_context.TARGET_CUDA_ARCHS
+        if major == 12 or (major == 8 and minor == "9")
+    ]
+    if len(supported_cuda_archs) == 0:
+        raise RuntimeError(
+            "No supported CUDA architectures found for sparse MLA SM120/SM89."
+        )
+    return [
+        f"-gencode=arch=compute_{major}{minor},code=sm_{major}{minor}"
+        for major, minor in sorted(supported_cuda_archs)
+    ] + current_compilation_context.COMMON_NVCC_FLAGS
 
 
 def gen_mla_module() -> JitSpec:
@@ -39,11 +60,18 @@ def gen_sparse_mla_sm120_module() -> JitSpec:
     page block size, and optional extra page block size happens inside the
     orchestrator.
     """
-    nvcc_flags = current_compilation_context.get_nvcc_flags_list(
-        supported_major_versions=[12]
-    )
+    nvcc_flags = _sparse_mla_nvcc_flags()
+    name = "sparse_mla_sm120"
+    if os.environ.get(_SPARSE_MLA_FORCE_SM89_PRIMS_ENV, "0") not in (
+        "",
+        "0",
+        "false",
+        "False",
+    ):
+        name += "_sm89_prims"
+        nvcc_flags.append("-DSPARSE_MLA_FORCE_SM89_PRIMS=1")
     return gen_jit_spec(
-        "sparse_mla_sm120",
+        name,
         [
             jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120.cu",
             jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120_decode_dsv3_2.cu",

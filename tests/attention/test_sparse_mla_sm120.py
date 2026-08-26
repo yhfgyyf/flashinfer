@@ -889,6 +889,7 @@ def test_sparse_mla_sm120_prefill_glm_nsa_arbitrary_fp32(num_heads: int) -> None
 
 
 _DSV4_PREFILL_CONFIGS = [
+    (8, 128),
     (16, 128),
     (32, 512),
     (64, 1024),
@@ -966,7 +967,7 @@ _DSV4_PREFILL_DUAL_CONFIGS = [
     (512, 2),
 ]
 
-_DSV4_PREFILL_DUAL_HEADS = [16, 32, 64, 128]
+_DSV4_PREFILL_DUAL_HEADS = [8, 16, 32, 64, 128]
 
 
 @pytest.mark.parametrize("num_heads", _DSV4_PREFILL_DUAL_HEADS)

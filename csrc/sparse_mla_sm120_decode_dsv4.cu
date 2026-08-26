@@ -61,6 +61,8 @@ static bool launch_decode_dsv4_impl(const bf16* Q, const uint8_t* KV_cache, cons
       + 2 * DSV4_N_WARPS * HPB * (int)sizeof(float)                   // sm_reduce
       + N_V_CHUNKS_LAUNCH * HPB * (int)sizeof(float)                  // sm_w_head_sc
       + 2 * HPB * (DSV4_BI + 16);                                     // sm_w_fp8 ×2 (vc parity)
+  static_assert(DYN_SMEM_BYTES + HPB * DSV4_BI * (int)sizeof(bf16) <= 101376,
+                "decode-dsv4 smem exceeds 99KB per-block limit");
 
   auto kernel = sparse_mla_decode_dsv4_kernel<MT, NUM_HEADS, TOPK, PAGE_BLOCK_SIZE>;
   CUDA_CHECK_BOOL(
@@ -132,8 +134,8 @@ static bool launch_decode_dsv4_impl(const bf16* Q, const uint8_t* KV_cache, cons
 }
 
 // Public surface — explicit instantiation switch over the PR-body bench grid.
-// DSV4 only, page_block_size=64 only. NUM_HEADS ∈ {8, 16, 32, 64, 128},
-// TOPK ∈ {128, 512, 1024}.
+// DSV4 only. PAGE_BLOCK_SIZE in {64, 256},
+// NUM_HEADS in {8, 16, 32, 64, 128}, TOPK in {128, 512, 1024}.
 bool launch_sparse_mla_decode_dsv4(ModelType mt, int num_heads, int topk, int page_block_size,
                                    int num_tokens, int num_splits, const bf16* Q,
                                    const uint8_t* KV_cache, const int32_t* indices, bf16* mid_out,
@@ -143,32 +145,46 @@ bool launch_sparse_mla_decode_dsv4(ModelType mt, int num_heads, int topk, int pa
                                    const int* extra_topk_length, int extra_topk, int pbs_extra,
                                    size_t stride_extra_kv_block, int chunks_per_block_override,
                                    float sm_scale, size_t stride_kv_block, cudaStream_t stream) {
-  if (mt != ModelType::DSV4 || page_block_size != 64) return false;
+  if (mt != ModelType::DSV4 || (page_block_size != 64 && page_block_size != 256)) return false;
   if (num_splits <= 0) return false;
-#define DSV4_DISPATCH(H, K)                                                                 \
-  if (num_heads == (H) && topk == (K)) {                                                    \
-    return launch_decode_dsv4_impl<ModelType::DSV4, (H), (K), 64>(                          \
+#define DSV4_DISPATCH_PBS(H, K, PBS)                                                        \
+  if (num_heads == (H) && topk == (K) && page_block_size == (PBS)) {                        \
+    return launch_decode_dsv4_impl<ModelType::DSV4, (H), (K), (PBS)>(                       \
         Q, KV_cache, indices, mid_out, mid_lse, topk_length, output, out_lse, attn_sink,    \
         extra_KV_cache, extra_indices, extra_topk_length, extra_topk, pbs_extra,            \
         stride_extra_kv_block, num_tokens, num_splits, chunks_per_block_override, sm_scale, \
         stride_kv_block, stream);                                                           \
   }
+#define DSV4_DISPATCH(H, K)   \
+  DSV4_DISPATCH_PBS(H, K, 64) \
+  DSV4_DISPATCH_PBS(H, K, 256)
   DSV4_DISPATCH(8, 128)
+  DSV4_DISPATCH(8, 192)
+  DSV4_DISPATCH(8, 256)
   DSV4_DISPATCH(8, 512)
   DSV4_DISPATCH(8, 1024)
   DSV4_DISPATCH(16, 128)
+  DSV4_DISPATCH(16, 192)
+  DSV4_DISPATCH(16, 256)
   DSV4_DISPATCH(16, 512)
   DSV4_DISPATCH(16, 1024)
   DSV4_DISPATCH(32, 128)
+  DSV4_DISPATCH(32, 192)
+  DSV4_DISPATCH(32, 256)
   DSV4_DISPATCH(32, 512)
   DSV4_DISPATCH(32, 1024)
   DSV4_DISPATCH(64, 128)
+  DSV4_DISPATCH(64, 192)
+  DSV4_DISPATCH(64, 256)
   DSV4_DISPATCH(64, 512)
   DSV4_DISPATCH(64, 1024)
   DSV4_DISPATCH(128, 128)
+  DSV4_DISPATCH(128, 192)
+  DSV4_DISPATCH(128, 256)
   DSV4_DISPATCH(128, 512)
   DSV4_DISPATCH(128, 1024)
 #undef DSV4_DISPATCH
+#undef DSV4_DISPATCH_PBS
   return false;
 }
 
