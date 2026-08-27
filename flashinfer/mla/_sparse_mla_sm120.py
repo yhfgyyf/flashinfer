@@ -28,9 +28,10 @@
 
 """Internal Sparse-MLA paged attention implementation for SM120.
 
-Auto-dispatches between decode (num_tokens <= 64) and prefill (larger). Both
-DSv3.2 (d_qk=576) and DSv4 (d_qk=512) decode go through dedicated warp-spec
-standalone kernels; prefill is dispatched through the shared orchestrator.
+Auto-dispatches between decode (num_tokens <= 64) and prefill (larger). DSv3.2
+(d_qk=576), DSv4 (d_qk=512), and GLM NoPE (d_qk=512) decode go through
+dedicated warp-spec standalone kernels; prefill is dispatched through the
+shared orchestrator.
 
 The user-facing sparse MLA entry points are
 ``flashinfer.mla.trtllm_batch_decode_sparse_mla_dsv4`` for DeepSeek V4 and
@@ -132,13 +133,26 @@ _DECODE_DSV3_2_DISPATCH = frozenset(
     }
 )
 _DECODE_DSV3_2_PAGE_BLOCK_SIZE = 64
+_DECODE_GLM_NOPE_TOPK2176_DISPATCH = frozenset(
+    {
+        (8, 2176),
+        (16, 2176),
+        (32, 2176),
+        (64, 2176),
+    }
+)
+_DECODE_GLM_NOPE_PAGE_BLOCK_SIZE = 64
 
 _MODEL_TYPE_DSV3_2 = 0
 _MODEL_TYPE_DSV4 = 1
 _MODEL_TYPE_GLM_NSA = 2
-_KV_SCALE_FORMATS = frozenset({"auto", "pow2_fp32", "arbitrary_fp32"})
+_MODEL_TYPE_GLM_NOPE = 3
+_KV_SCALE_FORMATS = frozenset(
+    {"auto", "pow2_fp32", "arbitrary_fp32", "arbitrary_fp32_nope"}
+)
 _BPT_DSV3_2 = 656
 _BPT_DSV4 = 584
+_BPT_GLM_NOPE = 528
 
 
 def _require_d_v_512(d_v: int) -> None:
@@ -170,9 +184,12 @@ def _resolve_model_type(d_qk: int, kv_scale_format: str) -> int:
             return _MODEL_TYPE_GLM_NSA
         return _MODEL_TYPE_DSV3_2
     if d_qk == 512:
+        if fmt == "arbitrary_fp32_nope":
+            return _MODEL_TYPE_GLM_NOPE
         if fmt != "auto":
             raise ValueError(
-                "kv_scale_format is only configurable for d_qk=576; "
+                "d_qk=512 supports kv_scale_format='auto' or "
+                "'arbitrary_fp32_nope'; "
                 f"got d_qk=512 with kv_scale_format={kv_scale_format!r}"
             )
         return _MODEL_TYPE_DSV4
@@ -184,6 +201,8 @@ def _bytes_per_token_for_model_type(model_type: int) -> int:
         return _BPT_DSV3_2
     if model_type == _MODEL_TYPE_DSV4:
         return _BPT_DSV4
+    if model_type == _MODEL_TYPE_GLM_NOPE:
+        return _BPT_GLM_NOPE
     raise ValueError(f"Unsupported SM120 sparse-MLA model_type={model_type}")
 
 
@@ -227,15 +246,31 @@ def _packed_kv_page_block_size(
 
 
 def _decode_dsv3_2_dispatchable(
-    num_tokens: int, num_heads: int, topk: int, d_qk: int, page_block_size: int
+    num_tokens: int,
+    num_heads: int,
+    topk: int,
+    d_qk: int,
+    page_block_size: int,
+    model_type: int,
 ) -> bool:
     """True iff decode-dsv3_2 supports this shape configuration."""
-    return (
+    supported_model_shape = (
+        model_type in (_MODEL_TYPE_DSV3_2, _MODEL_TYPE_GLM_NSA) and d_qk == 576
+    ) or (model_type == _MODEL_TYPE_GLM_NOPE and d_qk == 512)
+    dsv32_or_glm_nsa_dispatchable = (
         num_tokens <= _DECODE_MAX_TOKENS
-        and d_qk == 576
+        and supported_model_shape
         and page_block_size == _DECODE_DSV3_2_PAGE_BLOCK_SIZE
         and (num_heads, topk) in _DECODE_DSV3_2_DISPATCH
     )
+    glm_nope_topk2176_dispatchable = (
+        num_tokens <= _DECODE_MAX_TOKENS
+        and model_type == _MODEL_TYPE_GLM_NOPE
+        and d_qk == 512
+        and page_block_size == _DECODE_GLM_NOPE_PAGE_BLOCK_SIZE
+        and (num_heads, topk) in _DECODE_GLM_NOPE_TOPK2176_DISPATCH
+    )
+    return dsv32_or_glm_nsa_dispatchable or glm_nope_topk2176_dispatchable
 
 
 def _decode_dsv4_dispatchable(
@@ -366,7 +401,10 @@ def get_sparse_mla_sm120_module():
         if model_type in (
             _MODEL_TYPE_DSV3_2,
             _MODEL_TYPE_GLM_NSA,
-        ) and _decode_dsv3_2_dispatchable(num_tokens, num_heads, topk, d_qk, kv_pbs):
+            _MODEL_TYPE_GLM_NOPE,
+        ) and _decode_dsv3_2_dispatchable(
+            num_tokens, num_heads, topk, d_qk, kv_pbs, model_type
+        ):
             num_splits = (topk + _BI - 1) // _BI
             mid_out_view, mid_lse_view = _decode_scratch_views(
                 mid_out, mid_lse, num_tokens, num_heads, num_splits, d_v
@@ -473,7 +511,8 @@ def _sparse_mla_sm120_paged_attention(
     kv_scale_format : str
         Scale semantics for ``d_qk=576``. ``"auto"`` and ``"pow2_fp32"``
         select DSv3.2 power-of-2 FP32 inline scales; ``"arbitrary_fp32"``
-        selects GLM-style arbitrary FP32 inline scales.
+        selects GLM-style arbitrary FP32 inline scales. For ``d_qk=512``,
+        ``"arbitrary_fp32_nope"`` selects GLM NoPE 528B inline scales.
     topk_length : Optional[torch.Tensor]
         Effective top-k length per query token, shape ``[num_tokens]``, dtype
         int32. Required for sliding-window MLA near sequence start; ``None``
@@ -552,7 +591,8 @@ class _SparseMLAPagedAttentionRunner:
     kv_scale_format : str
         Scale semantics for ``d_qk=576``. ``"auto"`` and ``"pow2_fp32"``
         select DSv3.2 power-of-2 FP32 inline scales; ``"arbitrary_fp32"``
-        selects GLM-style arbitrary FP32 inline scales.
+        selects GLM-style arbitrary FP32 inline scales. For ``d_qk=512``,
+        ``"arbitrary_fp32_nope"`` selects GLM NoPE 528B inline scales.
     device : Optional[torch.device]
         Allocation target. Defaults to the current CUDA device.
 

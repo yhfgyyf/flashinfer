@@ -43,12 +43,13 @@ def gen_sparse_mla_sm120_module() -> JitSpec:
         supported_major_versions=[12]
     )
     return gen_jit_spec(
-        "sparse_mla_sm120",
+        "sparse_mla_sm120_glm_nope",
         [
             jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120.cu",
             jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120_decode_dsv3_2.cu",
             jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120_decode_dsv4.cu",
             jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120_prefill.cu",
+            jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120_cache.cu",
             jit_env.FLASHINFER_CSRC_DIR / "sparse_mla_sm120_jit_binding.cu",
         ],
         extra_cuda_cflags=nvcc_flags,

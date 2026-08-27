@@ -450,28 +450,64 @@ def _trtllm_batch_decode_sparse_mla_sm120(
     return out
 
 
-def _check_sm120_sparse_v32_kv_cache(kv_cache: torch.Tensor) -> torch.Tensor:
+def _check_sm120_sparse_v32_kv_cache(
+    kv_cache: torch.Tensor, expected_bytes_per_token: int
+) -> torch.Tensor:
     if kv_cache.dtype != torch.uint8:
         raise ValueError(
             "SM120 sparse MLA v32/GLM backend expects packed uint8 kv_cache, "
             f"got {kv_cache.dtype}"
         )
     if kv_cache.ndim == 3:
-        if kv_cache.size(-1) != 656:
+        if kv_cache.size(-1) != expected_bytes_per_token:
             raise ValueError(
-                "SM120 sparse MLA v32/GLM expects packed kv_cache last dim 656, "
+                "SM120 sparse MLA v32/GLM expects packed kv_cache last dim "
+                f"{expected_bytes_per_token}, "
                 f"got {tuple(kv_cache.shape)}"
             )
         return kv_cache
     if kv_cache.ndim == 4:
-        if kv_cache.size(1) != 1 or kv_cache.size(-1) != 656:
+        if kv_cache.size(1) != 1 or kv_cache.size(-1) != expected_bytes_per_token:
             raise ValueError(
                 "SM120 sparse MLA v32/GLM expects public HND kv_cache shape "
-                "[num_pages, 1, page_size, 656] or 3D shorthand "
-                f"[num_pages, page_size, 656], got {tuple(kv_cache.shape)}"
+                f"[num_pages, 1, page_size, {expected_bytes_per_token}] or "
+                f"3D shorthand [num_pages, page_size, {expected_bytes_per_token}], "
+                f"got {tuple(kv_cache.shape)}"
             )
         return kv_cache
     raise ValueError(f"Expected kv_cache.ndim == 3 or 4, got {kv_cache.ndim}")
+
+
+def _resolve_sm120_sparse_v32_glm_layout(
+    *,
+    query: torch.Tensor,
+    kv_lora_rank: int,
+    qk_rope_head_dim: int,
+    kv_scale_format: str,
+) -> Tuple[int, str]:
+    is_rope64 = (
+        kv_lora_rank == 512 and qk_rope_head_dim == 64 and query.size(-1) == 576
+    )
+    is_nope = (
+        kv_lora_rank == 512 and qk_rope_head_dim == 0 and query.size(-1) == 512
+    )
+    if not (is_rope64 or is_nope):
+        raise ValueError(
+            "SM120 sparse MLA v32/GLM expects either kv_lora_rank=512, "
+            "qk_rope_head_dim=64, query head dim 576, packed KV 656B; or "
+            "kv_lora_rank=512, qk_rope_head_dim=0, query head dim 512, "
+            "packed KV 528B. Got "
+            f"kv_lora_rank={kv_lora_rank}, qk_rope_head_dim={qk_rope_head_dim}, "
+            f"query dim={query.size(-1)}"
+        )
+    if is_nope:
+        if kv_scale_format not in ("auto", "arbitrary_fp32_nope"):
+            raise ValueError(
+                "SM120 sparse GLM NoPE expects kv_scale_format='auto' or "
+                f"'arbitrary_fp32_nope', got {kv_scale_format!r}"
+            )
+        return 528, "arbitrary_fp32_nope"
+    return 656, kv_scale_format
 
 
 def _normalize_sm120_sparse_v32_topk_length(
@@ -514,6 +550,7 @@ def _trtllm_batch_decode_sparse_mla_v32_sm120(
     qk_rope_head_dim: int,
     block_tables: torch.Tensor,
     seq_lens: Optional[torch.Tensor],
+    sparse_mla_top_k_lens: Optional[torch.Tensor],
     sparse_mla_top_k: int,
     out: Optional[torch.Tensor],
     bmm1_scale: Union[float, torch.Tensor],
@@ -547,13 +584,12 @@ def _trtllm_batch_decode_sparse_mla_v32_sm120(
         raise ValueError(
             f"SM120 sparse MLA v32/GLM expects BF16 query, got {query.dtype}"
         )
-    if kv_lora_rank != 512 or qk_rope_head_dim != 64 or query.size(-1) != 576:
-        raise ValueError(
-            "SM120 sparse MLA v32/GLM expects kv_lora_rank=512, "
-            f"qk_rope_head_dim=64, and query head dim 576; got "
-            f"kv_lora_rank={kv_lora_rank}, "
-            f"qk_rope_head_dim={qk_rope_head_dim}, query dim={query.size(-1)}"
-        )
+    expected_kv_bytes, kv_scale_format = _resolve_sm120_sparse_v32_glm_layout(
+        query=query,
+        kv_lora_rank=kv_lora_rank,
+        qk_rope_head_dim=qk_rope_head_dim,
+        kv_scale_format=kv_scale_format,
+    )
     if workspace_buffer.device != query.device:
         raise ValueError(
             "workspace_buffer must be on query device "
@@ -577,9 +613,11 @@ def _trtllm_batch_decode_sparse_mla_v32_sm120(
             f"{expected_block_tables_shape}, got {tuple(block_tables.shape)}"
         )
 
-    kv_cache = _check_sm120_sparse_v32_kv_cache(kv_cache)
+    kv_cache = _check_sm120_sparse_v32_kv_cache(kv_cache, expected_kv_bytes)
     topk_length = _normalize_sm120_sparse_v32_topk_length(
-        seq_lens,
+        sparse_mla_top_k_lens
+        if sparse_mla_top_k_lens is not None
+        else seq_lens,
         batch_size=batch_size,
         q_len_per_request=q_len_per_request,
         device=query.device,
@@ -3144,11 +3182,18 @@ def trtllm_batch_decode_with_kv_cache_mla(
         kv_lora_rank == nope_mla_dimensions.kv_lora_rank
         and qk_rope_head_dim == nope_mla_dimensions.qk_rope_head_dim
     )
-    if is_nope_mla and sparse_mla_top_k <= 0:
+    is_sm120_sparse_nope_candidate = (
+        backend in ("auto", "sparse") and is_nope_mla and sparse_mla_top_k > 0
+    )
+    if is_nope_mla and not is_sm120_sparse_nope_candidate and sparse_mla_top_k <= 0:
         raise ValueError(
             "Native qk_rope_head_dim=0 TRTLLM-GEN MLA requires sparse_mla_top_k > 0"
         )
-    if is_nope_mla and sparse_mla_top_k_lens is None:
+    if (
+        is_nope_mla
+        and not is_sm120_sparse_nope_candidate
+        and sparse_mla_top_k_lens is None
+    ):
         raise ValueError(
             "Native qk_rope_head_dim=0 TRTLLM-GEN MLA requires sparse_mla_top_k_lens"
         )
@@ -3270,6 +3315,7 @@ def trtllm_batch_decode_with_kv_cache_mla(
             qk_rope_head_dim=qk_rope_head_dim,
             block_tables=block_tables,
             seq_lens=seq_lens,
+            sparse_mla_top_k_lens=sparse_mla_top_k_lens,
             sparse_mla_top_k=sparse_mla_top_k,
             out=out,
             bmm1_scale=bmm1_scale,
@@ -3280,6 +3326,11 @@ def trtllm_batch_decode_with_kv_cache_mla(
             lse=lse,
             return_lse=return_lse,
             kv_scale_format=kv_scale_format,
+        )
+
+    if is_nope_mla and sparse_mla_top_k_lens is None:
+        raise ValueError(
+            "Native qk_rope_head_dim=0 TRTLLM-GEN MLA requires sparse_mla_top_k_lens"
         )
 
     if seq_lens is None:

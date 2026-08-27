@@ -211,35 +211,33 @@ void launch_prefill_mg_dual(const bf16* Q, const uint8_t* KV_cache, const int32_
   CUDA_CHECK(cudaLaunchKernelExC(&config, (const void*)kernel, args));
 }
 
-template <ModelType MT>
-inline bool dispatch_v32(int num_heads, int topk, const bf16* Q, const uint8_t* KV,
+template <ModelType MT, int TOPK, int PAGE_BLOCK_SIZE>
+inline bool dispatch_v32_shape(int num_heads, const bf16* Q, const uint8_t* KV,
                          const int32_t* indices, const float* attn_sink, bf16* output,
                          float* out_lse, float sm_scale, int num_tokens, size_t stride_kv_block,
                          const int* topk_length_ptr, cudaStream_t stream) {
-  static_assert(KVCacheTraits<MT>::D_QK == 576);
-  if (topk != 2048) return false;
+  static_assert(KVCacheTraits<MT>::D_QK == 576 || KVCacheTraits<MT>::D_QK == 512);
 
-  // PBS=64 matches the V32 decode (`decode_dsv3_2_kernel.cuh`). NH=8 covers
-  // small-TP shards; the SG kernel zero-pads invalid head slots up to HPB=16
-  // internally and gates write-back by VALID_HPB.
+  // NH=8 covers small-TP shards; the SG kernel zero-pads invalid head slots up
+  // to HPB=16 internally and gates write-back by VALID_HPB.
   if (num_heads <= HPB) {
     if (num_heads == 8) {
-      launch_prefill_sg<MT, ComputeMode::FP8, 8, 2048, 64>(
+      launch_prefill_sg<MT, ComputeMode::FP8, 8, TOPK, PAGE_BLOCK_SIZE>(
           Q, KV, indices, attn_sink, output, out_lse, sm_scale, num_tokens, stride_kv_block,
           topk_length_ptr, stream);
       return true;
     }
     if (num_heads != 16) return false;
-    launch_prefill_sg<MT, ComputeMode::FP8, 16, 2048, 64>(Q, KV, indices, attn_sink, output,
-                                                          out_lse, sm_scale, num_tokens,
-                                                          stride_kv_block, topk_length_ptr, stream);
+    launch_prefill_sg<MT, ComputeMode::FP8, 16, TOPK, PAGE_BLOCK_SIZE>(
+        Q, KV, indices, attn_sink, output, out_lse, sm_scale, num_tokens, stride_kv_block,
+        topk_length_ptr, stream);
     return true;
   }
 
-#define DISPATCH_DSV3_2_MG(NH)                                                             \
-  launch_prefill_mg<MT, ComputeMode::FP8, NH, 2048, 64>(Q, KV, indices, attn_sink, output, \
-                                                        out_lse, sm_scale, num_tokens,     \
-                                                        stride_kv_block, topk_length_ptr, stream)
+#define DISPATCH_DSV3_2_MG(NH)                                                                     \
+  launch_prefill_mg<MT, ComputeMode::FP8, NH, TOPK, PAGE_BLOCK_SIZE>(                              \
+      Q, KV, indices, attn_sink, output, out_lse, sm_scale, num_tokens, stride_kv_block,           \
+      topk_length_ptr, stream)
 
   switch (num_heads) {
     case 32:
@@ -255,6 +253,48 @@ inline bool dispatch_v32(int num_heads, int topk, const bf16* Q, const uint8_t* 
       return false;
   }
 #undef DISPATCH_DSV3_2_MG
+}
+
+template <ModelType MT>
+inline bool dispatch_v32(int num_heads, int topk, int page_block_size, const bf16* Q,
+                         const uint8_t* KV, const int32_t* indices, const float* attn_sink,
+                         bf16* output, float* out_lse, float sm_scale, int num_tokens,
+                         size_t stride_kv_block, const int* topk_length_ptr,
+                         cudaStream_t stream) {
+  if (topk == 2048 && page_block_size == 64) {
+    return dispatch_v32_shape<MT, 2048, 64>(num_heads, Q, KV, indices, attn_sink, output, out_lse,
+                                            sm_scale, num_tokens, stride_kv_block, topk_length_ptr,
+                                            stream);
+  }
+  if constexpr (MT == ModelType::GLM_NOPE) {
+    if (topk == 2176 && page_block_size == 64) {
+      switch (num_heads) {
+        case 8:
+          launch_prefill_sg<MT, ComputeMode::FP8, 8, 2176, 64>(
+              Q, KV, indices, attn_sink, output, out_lse, sm_scale, num_tokens, stride_kv_block,
+              topk_length_ptr, stream);
+          return true;
+        case 16:
+          launch_prefill_sg<MT, ComputeMode::FP8, 16, 2176, 64>(
+              Q, KV, indices, attn_sink, output, out_lse, sm_scale, num_tokens, stride_kv_block,
+              topk_length_ptr, stream);
+          return true;
+        case 32:
+          launch_prefill_mg<MT, ComputeMode::FP8, 32, 2176, 64>(
+              Q, KV, indices, attn_sink, output, out_lse, sm_scale, num_tokens, stride_kv_block,
+              topk_length_ptr, stream);
+          return true;
+        case 64:
+          launch_prefill_mg<MT, ComputeMode::FP8, 64, 2176, 64>(
+              Q, KV, indices, attn_sink, output, out_lse, sm_scale, num_tokens, stride_kv_block,
+              topk_length_ptr, stream);
+          return true;
+        default:
+          return false;
+      }
+    }
+  }
+  return false;
 }
 
 inline bool dispatch_dsv4_single(int num_heads, int topk, const bf16* Q, const uint8_t* KV,
@@ -425,13 +465,17 @@ bool sparse_mla_prefill_dispatch(ModelType mt, int num_heads, int topk, int page
 
   switch (mt) {
     case ModelType::DSV3_2:
-      return dispatch_v32<ModelType::DSV3_2>(num_heads, topk, Q, KV_cache, indices, attn_sink,
-                                             output, out_lse, sm_scale, num_tokens, stride_kv_block,
-                                             topk_length, stream);
+      return dispatch_v32<ModelType::DSV3_2>(num_heads, topk, page_block_size, Q, KV_cache,
+                                             indices, attn_sink, output, out_lse, sm_scale,
+                                             num_tokens, stride_kv_block, topk_length, stream);
     case ModelType::GLM_NSA:
-      return dispatch_v32<ModelType::GLM_NSA>(num_heads, topk, Q, KV_cache, indices, attn_sink,
-                                              output, out_lse, sm_scale, num_tokens,
-                                              stride_kv_block, topk_length, stream);
+      return dispatch_v32<ModelType::GLM_NSA>(num_heads, topk, page_block_size, Q, KV_cache,
+                                              indices, attn_sink, output, out_lse, sm_scale,
+                                              num_tokens, stride_kv_block, topk_length, stream);
+    case ModelType::GLM_NOPE:
+      return dispatch_v32<ModelType::GLM_NOPE>(num_heads, topk, page_block_size, Q, KV_cache,
+                                               indices, attn_sink, output, out_lse, sm_scale,
+                                               num_tokens, stride_kv_block, topk_length, stream);
     case ModelType::DSV4:
       return dispatch_dsv4_single(num_heads, topk, Q, KV_cache, indices, attn_sink, output, out_lse,
                                   sm_scale, num_tokens, stride_kv_block, topk_length, stream);
