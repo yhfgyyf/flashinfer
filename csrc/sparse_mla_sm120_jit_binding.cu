@@ -33,12 +33,13 @@ bool launch_sparse_mla_decode_dsv4(ModelType mt, int num_heads, int topk, int pa
                                    size_t stride_extra_kv_block, int chunks_per_block_override,
                                    float sm_scale, size_t stride_kv_block, cudaStream_t stream);
 
-bool launch_sparse_mla_decode_dsv3_2(ModelType mt, int num_heads, int topk, int num_tokens,
-                                     int num_splits, const bf16* Q, const uint8_t* KV_cache,
-                                     const int32_t* indices, bf16* mid_out, float* mid_lse,
-                                     bf16* output, float* out_lse, const int* topk_length,
-                                     const float* attn_sink, int chunks_per_block_override,
-                                     float sm_scale, size_t stride_kv_block, cudaStream_t stream);
+bool launch_sparse_mla_decode_dsv3_2(ModelType mt, int num_heads, int topk, int page_block_size,
+                                     int num_tokens, int num_splits, const bf16* Q,
+                                     const uint8_t* KV_cache, const int32_t* indices,
+                                     bf16* mid_out, float* mid_lse, bf16* output, float* out_lse,
+                                     const int* topk_length, const float* attn_sink,
+                                     int chunks_per_block_override, float sm_scale,
+                                     size_t stride_kv_block, cudaStream_t stream);
 
 namespace {
 
@@ -76,6 +77,20 @@ inline PagedKVLayout parse_paged_kv_layout(const TensorView& kv, int bpt, const 
   TVM_FFI_ICHECK(false) << name << " 4D form must have singleton KV-head axis at dim 1 "
                         << "(HND) or dim 2 (NHD)";
   return {0, 0};
+}
+
+inline int bytes_per_token(ModelType mt) {
+  switch (mt) {
+    case ModelType::DSV3_2:
+    case ModelType::GLM_NSA:
+      return 656;
+    case ModelType::DSV4:
+      return 584;
+    case ModelType::GLM_NOPE:
+      return 528;
+  }
+  TVM_FFI_ICHECK(false) << "Unsupported sparse MLA model type";
+  return 0;
 }
 
 }  // namespace
@@ -178,13 +193,17 @@ void SparseMlaSm120DecodeDsv3_2(TensorView q, TensorView kv_cache, TensorView in
   const int num_heads = static_cast<int>(q.size(1));
   const int topk = static_cast<int>(indices.size(-1));
   const int d_qk = static_cast<int>(q.size(2));
-  TVM_FFI_ICHECK_EQ(d_qk, 576) << "decode-dsv3_2 expects DSV3_2 layout (d_qk=576); got " << d_qk;
+  TVM_FFI_ICHECK(d_qk == 576 || d_qk == 512)
+      << "decode-dsv3_2 expects V32-family layout (d_qk=576 or 512); got " << d_qk;
   const auto mt = static_cast<ModelType>(model_type);
-  TVM_FFI_ICHECK(mt == ModelType::DSV3_2 || mt == ModelType::GLM_NSA)
-      << "decode-dsv3_2 expects model_type DSV3_2 or GLM_NSA; got " << model_type;
+  TVM_FFI_ICHECK(mt == ModelType::DSV3_2 || mt == ModelType::GLM_NSA ||
+                 mt == ModelType::GLM_NOPE)
+      << "decode-dsv3_2 expects model_type DSV3_2, GLM_NSA, or GLM_NOPE; got " << model_type;
+  TVM_FFI_ICHECK((d_qk == 576 && mt != ModelType::GLM_NOPE) ||
+                 (d_qk == 512 && mt == ModelType::GLM_NOPE))
+      << "decode-dsv3_2 got inconsistent d_qk/model_type pair";
 
-  constexpr int BPT_DSV3_2 = 656;
-  const PagedKVLayout kv_layout = parse_paged_kv_layout(kv_cache, BPT_DSV3_2, "kv_cache");
+  const PagedKVLayout kv_layout = parse_paged_kv_layout(kv_cache, bytes_per_token(mt), "kv_cache");
 
   const int* topk_len_ptr =
       topk_length.has_value() ? static_cast<const int*>(topk_length.value().data_ptr()) : nullptr;
@@ -193,7 +212,7 @@ void SparseMlaSm120DecodeDsv3_2(TensorView q, TensorView kv_cache, TensorView in
 
   cudaStream_t stream = get_stream(q.device());
   bool ok = launch_sparse_mla_decode_dsv3_2(
-      mt, num_heads, topk, num_tokens, static_cast<int>(num_splits),
+      mt, num_heads, topk, kv_layout.page_block_size, num_tokens, static_cast<int>(num_splits),
       static_cast<const bf16*>(q.data_ptr()), static_cast<const uint8_t*>(kv_cache.data_ptr()),
       static_cast<const int32_t*>(indices.data_ptr()), static_cast<bf16*>(mid_out.data_ptr()),
       static_cast<float*>(mid_lse.data_ptr()), static_cast<bf16*>(output.data_ptr()),

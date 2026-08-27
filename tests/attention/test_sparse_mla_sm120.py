@@ -179,8 +179,35 @@ def quantize_kv_glm_nsa(kv_bf16: torch.Tensor) -> torch.Tensor:
     return result.view(nb, bs, 1, bpt)
 
 
+def quantize_kv_glm_nope(kv_bf16: torch.Tensor) -> torch.Tensor:
+    """Pack bf16 KV into GLM NoPE 528B inline format."""
+    d_nope, tile_size, num_tiles = 512, 128, 4
+    scale_bytes = num_tiles * 4
+    bpt = d_nope + scale_bytes
+    nb, bs, hk, d = kv_bf16.shape
+    assert d == d_nope and hk == 1
+    nt = nb * bs
+    kv = kv_bf16.reshape(nt, d)
+    result = torch.zeros(nt, bpt, dtype=torch.uint8, device=kv.device)
+
+    for ti in range(num_tiles):
+        tile = kv[:, ti * tile_size : (ti + 1) * tile_size].float()
+        scale = (tile.abs().amax(dim=-1).clamp(min=1e-4) / 448.0).to(torch.float32)
+        fp8 = (tile / scale.unsqueeze(-1)).clamp(-448, 448).to(torch.float8_e4m3fn)
+        result[:, ti * tile_size : (ti + 1) * tile_size] = fp8.view(torch.uint8)
+        result[:, d_nope + ti * 4 : d_nope + (ti + 1) * 4] = (
+            scale.view(torch.float32).view(torch.uint8).view(nt, 4)
+        )
+
+    return result.view(nb, bs, 1, bpt)
+
+
 def _assert_has_non_pow2_inline_scales(packed: torch.Tensor) -> None:
-    scales = packed.reshape(-1, 656)[:, 512:528].contiguous().view(torch.float32)
+    scales = (
+        packed.reshape(-1, packed.shape[-1])[:, 512:528]
+        .contiguous()
+        .view(torch.float32)
+    )
     log2_scales = scales.float().log2()
     assert torch.any((log2_scales - log2_scales.round()).abs() > 1e-3)
 
@@ -212,6 +239,32 @@ def dequantize_kv_dsv3_2(packed: torch.Tensor) -> torch.Tensor:
     rope_bytes = p[:, d_nope + scale_bytes :].contiguous()
     result[:, d_nope:] = rope_bytes.view(torch.bfloat16).reshape(nt, d_rope)
     return result.view(nb, bs, 1, d_nope + d_rope)
+
+
+def dequantize_kv_glm_nope(packed: torch.Tensor) -> torch.Tensor:
+    """Unpack GLM NoPE FP8 INLINE → bf16."""
+    d_nope, tile_size, num_tiles = 512, 128, 4
+    nb, bs, _, _ = packed.shape
+    nt = nb * bs
+    p = packed.reshape(nt, -1)
+
+    result = torch.zeros(nt, d_nope, dtype=torch.bfloat16, device=p.device)
+    for ti in range(num_tiles):
+        fp8 = (
+            p[:, ti * tile_size : (ti + 1) * tile_size]
+            .view(torch.float8_e4m3fn)
+            .float()
+        )
+        scale = (
+            p[:, d_nope + ti * 4 : d_nope + (ti + 1) * 4]
+            .contiguous()
+            .view(torch.float32)
+            .squeeze(-1)
+        )
+        result[:, ti * tile_size : (ti + 1) * tile_size] = (
+            fp8 * scale.unsqueeze(-1)
+        ).to(torch.bfloat16)
+    return result.view(nb, bs, 1, d_nope)
 
 
 # PyTorch SDPA reference.
@@ -909,6 +962,366 @@ def test_sparse_mla_sm120_decode_glm_nsa_arbitrary_fp32() -> None:
 
     torch.testing.assert_close(output, ref_out, atol=5e-2, rtol=5e-2)
     torch.testing.assert_close(out_lse, ref_lse, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize(
+    "num_tokens,topk", [(1, 128), (1, 2048), (16, 512), (64, 2048)]
+)
+def test_sparse_mla_sm120_decode_glm_nope_arbitrary_fp32(
+    num_tokens: int, topk: int
+) -> None:
+    torch.manual_seed(3)
+    device = torch.device("cuda")
+    d_qk, d_v = 512, 512
+    num_heads = 16
+    page_block_size = 64
+    num_blocks = 64
+    s_kv = num_blocks * page_block_size
+
+    kv_bf16 = (
+        torch.randn(
+            num_blocks, page_block_size, 1, d_qk, device=device, dtype=torch.bfloat16
+        )
+        / 10.0
+    ).clamp(-1, 1)
+    kv_packed = quantize_kv_glm_nope(kv_bf16)
+    _assert_has_non_pow2_inline_scales(kv_packed)
+    kv_dequant = dequantize_kv_glm_nope(kv_packed)
+
+    q = (
+        torch.randn(num_tokens, num_heads, d_qk, device=device, dtype=torch.bfloat16)
+        / 10.0
+    ).clamp(-1, 1)
+    indices = torch.randint(
+        0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
+    )
+    indices[:, topk // 2 :] = -1
+    sm_scale = d_qk**-0.5
+    ref_out, ref_lse = _ref_sparse_attn(q, kv_dequant, indices, sm_scale, d_v)
+
+    output = torch.zeros(
+        (num_tokens, num_heads, d_v), dtype=torch.bfloat16, device=device
+    )
+    out_lse = torch.zeros((num_tokens, num_heads), dtype=torch.float32, device=device)
+    mid_out, mid_lse = _make_decode_scratch(num_tokens, num_heads, topk, d_v, device)
+
+    sparse_mla_sm120_paged_attention(
+        q,
+        kv_packed,
+        indices,
+        output,
+        out_lse,
+        sm_scale,
+        d_v=d_v,
+        kv_scale_format="arbitrary_fp32_nope",
+        mid_out=mid_out,
+        mid_lse=mid_lse,
+    )
+
+    torch.testing.assert_close(output, ref_out, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(out_lse, ref_lse, atol=5e-2, rtol=5e-2)
+
+
+def test_sparse_mla_sm120_public_api_glm_nope_partial_topk() -> None:
+    torch.manual_seed(5)
+    device = torch.device("cuda")
+    d_qk, d_v = 512, 512
+    num_tokens, num_heads, topk = 4, 16, 512
+    topk_len = 133
+    page_block_size = 64
+    num_blocks = 16
+    s_kv = num_blocks * page_block_size
+
+    kv_bf16 = (
+        torch.randn(
+            num_blocks, page_block_size, 1, d_qk, device=device, dtype=torch.bfloat16
+        )
+        / 10.0
+    ).clamp(-1, 1)
+    kv_packed = quantize_kv_glm_nope(kv_bf16)
+    kv_dequant = dequantize_kv_glm_nope(kv_packed)
+    kv_hnd = kv_packed.transpose(1, 2)
+
+    q = (
+        torch.randn(num_tokens, num_heads, d_qk, device=device, dtype=torch.bfloat16)
+        / 10.0
+    ).clamp(-1, 1)
+    indices = torch.randint(
+        0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
+    )
+    indices[:, topk_len:] = -1
+    topk_length = torch.full(
+        (num_tokens,), topk_len, dtype=torch.int32, device=device
+    )
+    attn_sink = torch.randn(num_heads, dtype=torch.float32, device=device)
+    sm_scale = d_qk**-0.5
+    ref_out, ref_lse = _ref_sparse_attn(
+        q,
+        kv_dequant,
+        indices,
+        sm_scale,
+        d_v,
+        attn_sink=attn_sink,
+        topk_length=topk_length,
+    )
+
+    out, out_lse = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+        query=q.unsqueeze(1),
+        kv_cache=kv_hnd,
+        workspace_buffer=torch.empty(16 << 20, dtype=torch.uint8, device=device),
+        qk_nope_head_dim=256,
+        kv_lora_rank=512,
+        qk_rope_head_dim=0,
+        block_tables=indices.unsqueeze(1),
+        # Request sequence lengths and compact sparse lengths are distinct
+        # public-API inputs; the sparse path must honor the latter.
+        seq_lens=torch.ones_like(topk_length),
+        max_seq_len=topk,
+        sparse_mla_top_k=topk,
+        sparse_mla_top_k_lens=topk_length,
+        bmm1_scale=sm_scale,
+        bmm2_scale=1.0,
+        sinks=attn_sink,
+        backend="sparse",
+        return_lse=True,
+    )
+
+    torch.testing.assert_close(out.squeeze(1), ref_out, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(out_lse.squeeze(1), ref_lse, atol=5e-2, rtol=5e-2)
+
+
+def test_sparse_mla_sm120_public_api_glm_nope_pbs64_topk2176() -> None:
+    torch.manual_seed(6)
+    device = torch.device("cuda")
+    d_qk, d_v = 512, 512
+    num_tokens, num_heads, topk = 4, 16, 2176
+    topk_len = 2051
+    page_block_size = 64
+    num_blocks = 20
+    s_kv = num_blocks * page_block_size
+
+    kv_bf16 = (
+        torch.randn(
+            num_blocks, page_block_size, 1, d_qk, device=device, dtype=torch.bfloat16
+        )
+        / 10.0
+    ).clamp(-1, 1)
+    kv_packed = quantize_kv_glm_nope(kv_bf16)
+    kv_dequant = dequantize_kv_glm_nope(kv_packed)
+
+    q = (
+        torch.randn(num_tokens, num_heads, d_qk, device=device, dtype=torch.bfloat16)
+        / 10.0
+    ).clamp(-1, 1)
+    indices = torch.randint(
+        0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
+    )
+    indices[:, topk_len:] = -1
+    topk_length = torch.full(
+        (num_tokens,), topk_len, dtype=torch.int32, device=device
+    )
+    sm_scale = d_qk**-0.5
+    ref_out, ref_lse = _ref_sparse_attn(
+        q, kv_dequant, indices, sm_scale, d_v, topk_length=topk_length
+    )
+
+    output, out_lse = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+        query=q.unsqueeze(1),
+        kv_cache=kv_packed.transpose(1, 2),
+        workspace_buffer=torch.empty(64 << 20, dtype=torch.uint8, device=device),
+        qk_nope_head_dim=256,
+        kv_lora_rank=512,
+        qk_rope_head_dim=0,
+        block_tables=indices.unsqueeze(1),
+        seq_lens=topk_length,
+        max_seq_len=topk,
+        sparse_mla_top_k=topk,
+        sparse_mla_top_k_lens=topk_length,
+        bmm1_scale=sm_scale,
+        bmm2_scale=1.0,
+        backend="sparse",
+        return_lse=True,
+    )
+
+    torch.testing.assert_close(output.squeeze(1), ref_out, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(out_lse.squeeze(1), ref_lse, atol=5e-2, rtol=5e-2)
+
+
+def test_sparse_mla_sm120_decode_glm_nope_rejects_rope_layout() -> None:
+    device = torch.device("cuda")
+    d_qk, d_v = 512, 512
+    num_tokens, num_heads, topk = 1, 16, 2048
+    page_block_size = 64
+    num_blocks = 64
+
+    q = torch.zeros(num_tokens, num_heads, d_qk, device=device, dtype=torch.bfloat16)
+    kv_packed = torch.zeros(
+        num_blocks,
+        page_block_size,
+        1,
+        656,
+        device=device,
+        dtype=torch.uint8,
+    )
+    indices = torch.zeros(num_tokens, topk, device=device, dtype=torch.int32)
+    output = torch.zeros(
+        (num_tokens, num_heads, d_v), dtype=torch.bfloat16, device=device
+    )
+    out_lse = torch.zeros((num_tokens, num_heads), dtype=torch.float32, device=device)
+    mid_out, mid_lse = _make_decode_scratch(num_tokens, num_heads, topk, d_v, device)
+
+    with pytest.raises(ValueError, match="last dim must be 528"):
+        sparse_mla_sm120_paged_attention(
+            q,
+            kv_packed,
+            indices,
+            output,
+            out_lse,
+            d_qk**-0.5,
+            d_v=d_v,
+            kv_scale_format="arbitrary_fp32_nope",
+            mid_out=mid_out,
+            mid_lse=mid_lse,
+        )
+
+
+def test_sparse_mla_sm120_prefill_glm_nope_arbitrary_fp32() -> None:
+    torch.manual_seed(4)
+    device = torch.device("cuda")
+    d_qk, d_v = 512, 512
+    num_tokens, num_heads, topk = 65, 16, 2048
+    page_block_size = 64
+    num_blocks = 64
+    s_kv = num_blocks * page_block_size
+
+    kv_bf16 = (
+        torch.randn(
+            num_blocks, page_block_size, 1, d_qk, device=device, dtype=torch.bfloat16
+        )
+        / 10.0
+    ).clamp(-1, 1)
+    kv_packed = quantize_kv_glm_nope(kv_bf16)
+    _assert_has_non_pow2_inline_scales(kv_packed)
+    kv_dequant = dequantize_kv_glm_nope(kv_packed)
+
+    q = (
+        torch.randn(num_tokens, num_heads, d_qk, device=device, dtype=torch.bfloat16)
+        / 10.0
+    ).clamp(-1, 1)
+    indices = torch.randint(
+        0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
+    )
+    indices[:, topk // 2 :] = -1
+    sm_scale = d_qk**-0.5
+    ref_out, ref_lse = _ref_sparse_attn(q, kv_dequant, indices, sm_scale, d_v)
+
+    output = torch.zeros(
+        (num_tokens, num_heads, d_v), dtype=torch.bfloat16, device=device
+    )
+    out_lse = torch.zeros((num_tokens, num_heads), dtype=torch.float32, device=device)
+
+    sparse_mla_sm120_paged_attention(
+        q,
+        kv_packed,
+        indices,
+        output,
+        out_lse,
+        sm_scale,
+        d_v=d_v,
+        kv_scale_format="arbitrary_fp32_nope",
+    )
+
+    torch.testing.assert_close(output, ref_out, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(out_lse, ref_lse, atol=5e-2, rtol=5e-2)
+
+
+def test_sparse_mla_sm120_prefill_glm_nope_pbs64_topk2176() -> None:
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    d_qk, d_v = 512, 512
+    num_tokens, num_heads, topk = 65, 16, 2176
+    topk_len = 2051
+    page_block_size = 64
+    num_blocks = 20
+    s_kv = num_blocks * page_block_size
+
+    kv_bf16 = (
+        torch.randn(
+            num_blocks, page_block_size, 1, d_qk, device=device, dtype=torch.bfloat16
+        )
+        / 10.0
+    ).clamp(-1, 1)
+    kv_packed = quantize_kv_glm_nope(kv_bf16)
+    kv_dequant = dequantize_kv_glm_nope(kv_packed)
+
+    q = (
+        torch.randn(num_tokens, num_heads, d_qk, device=device, dtype=torch.bfloat16)
+        / 10.0
+    ).clamp(-1, 1)
+    indices = torch.randint(
+        0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
+    )
+    indices[:, topk_len:] = -1
+    topk_length = torch.full(
+        (num_tokens,), topk_len, dtype=torch.int32, device=device
+    )
+    sm_scale = d_qk**-0.5
+    ref_out, ref_lse = _ref_sparse_attn(
+        q, kv_dequant, indices, sm_scale, d_v, topk_length=topk_length
+    )
+
+    output = torch.zeros(
+        (num_tokens, num_heads, d_v), dtype=torch.bfloat16, device=device
+    )
+    out_lse = torch.zeros((num_tokens, num_heads), dtype=torch.float32, device=device)
+
+    sparse_mla_sm120_paged_attention(
+        q,
+        kv_packed,
+        indices,
+        output,
+        out_lse,
+        sm_scale,
+        d_v=d_v,
+        kv_scale_format="arbitrary_fp32_nope",
+        topk_length=topk_length,
+    )
+
+    torch.testing.assert_close(output, ref_out, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(out_lse, ref_lse, atol=5e-2, rtol=5e-2)
+
+
+def test_sparse_mla_sm120_prefill_glm_nope_zero_topk_length() -> None:
+    device = torch.device("cuda")
+    num_tokens, num_heads, topk = 65, 16, 2048
+    d_qk, d_v = 512, 512
+
+    q = torch.zeros(num_tokens, num_heads, d_qk, device=device, dtype=torch.bfloat16)
+    kv_cache = torch.empty((1, 64, 1, 528), dtype=torch.uint8, device=device)
+    indices = torch.full(
+        (num_tokens, topk), 1_000_000, dtype=torch.int32, device=device
+    )
+    topk_length = torch.zeros(num_tokens, dtype=torch.int32, device=device)
+    output = torch.empty(
+        (num_tokens, num_heads, d_v), dtype=torch.bfloat16, device=device
+    )
+    out_lse = torch.empty((num_tokens, num_heads), dtype=torch.float32, device=device)
+
+    sparse_mla_sm120_paged_attention(
+        q,
+        kv_cache,
+        indices,
+        output,
+        out_lse,
+        d_qk**-0.5,
+        d_v=d_v,
+        kv_scale_format="arbitrary_fp32_nope",
+        topk_length=topk_length,
+    )
+    torch.cuda.synchronize()
+
+    torch.testing.assert_close(output, torch.zeros_like(output))
+    torch.testing.assert_close(out_lse, torch.full_like(out_lse, -1e30))
 
 
 @pytest.mark.parametrize("num_heads", [8, 32])

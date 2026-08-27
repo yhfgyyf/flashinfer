@@ -36,7 +36,7 @@
 // These determine smem strides, MMA loop counts, IO gather sizes,
 // and all dimension-dependent kernel parameters.
 //
-// Both model types share: D_ROPE=64, D_V=512, HPB=16, BI=64.
+// Supported models share D_V=512, HPB=16, BI=64. RoPE width is model-specific.
 
 template <ModelType MT>
 struct KVCacheTraits;
@@ -90,6 +90,15 @@ struct KVCacheTraits<ModelType::DSV3_2> {
 template <>
 struct KVCacheTraits<ModelType::GLM_NSA> : KVCacheTraits<ModelType::DSV3_2> {
   static constexpr ScaleFormat SCALE_FORMAT = ScaleFormat::ARBITRARY_FP32;
+};
+
+template <>
+struct KVCacheTraits<ModelType::GLM_NOPE> : KVCacheTraits<ModelType::DSV3_2> {
+  static constexpr int D_ROPE = 0;
+  static constexpr int D_QK = D_NOPE;  // 512
+  static constexpr ScaleFormat SCALE_FORMAT = ScaleFormat::ARBITRARY_FP32;
+  static constexpr int KV_GMEM_STRIDE = D_NOPE + SCALE_BYTES_PER_TOKEN;  // 528
+  static constexpr int KV_ROPE_GMEM_OFFSET = KV_GMEM_STRIDE;
 };
 
 template <>
@@ -147,9 +156,7 @@ struct KVCacheTraits<ModelType::DSV4> {
 
 static constexpr int HPB = 16;
 static constexpr int BI = 64;
-// D_ROPE and D_V are shared across all supported models; the asserts below
-// pin them to KVCacheTraits<...> so a new model with diverging values has
-// to opt out explicitly.
+// D_ROPE is the RoPE-family width. NoPE models use KVCacheTraits<MT>::D_ROPE.
 static constexpr int D_ROPE = 64;
 static constexpr int D_V = 512;
 static_assert(KVCacheTraits<ModelType::DSV3_2>::D_ROPE == D_ROPE);
@@ -158,6 +165,8 @@ static_assert(KVCacheTraits<ModelType::DSV4>::D_ROPE == D_ROPE);
 static_assert(KVCacheTraits<ModelType::DSV4>::D_V == D_V);
 static_assert(KVCacheTraits<ModelType::GLM_NSA>::D_ROPE == D_ROPE);
 static_assert(KVCacheTraits<ModelType::GLM_NSA>::D_V == D_V);
+static_assert(KVCacheTraits<ModelType::GLM_NOPE>::D_ROPE == 0);
+static_assert(KVCacheTraits<ModelType::GLM_NOPE>::D_V == D_V);
 
 // Warp configuration
 static constexpr int N_MATH_WARPS = 8;

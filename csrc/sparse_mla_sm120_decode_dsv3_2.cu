@@ -10,7 +10,9 @@
 //   num_heads ∈ {8, 16, 32, 64, 128}
 //   topk      ∈ {128, 512, 1024, 2048}
 //   pbs       = 64
-// = 20 instantiations.
+// plus GLM NoPE's vLLM runtime shape:
+//   topk      = 2176
+//   pbs       = 64
 
 #include <cuda_runtime.h>
 
@@ -30,7 +32,7 @@ namespace flashinfer::sparse_mla_sm120 {
     }                                                                       \
   } while (0)
 
-template <ModelType MT, int NUM_HEADS, int TOPK>
+template <ModelType MT, int NUM_HEADS, int TOPK, int PAGE_BLOCK_SIZE>
 static bool launch_decode_dsv3_2_impl(const bf16* Q, const uint8_t* KV_cache,
                                       const int32_t* indices, bf16* mid_out, float* mid_lse,
                                       const int* topk_length, bf16* output, float* out_lse,
@@ -38,7 +40,7 @@ static bool launch_decode_dsv3_2_impl(const bf16* Q, const uint8_t* KV_cache,
                                       int chunks_per_block_override, float sm_scale,
                                       size_t stride_kv_block, cudaStream_t stream) {
   using KV = KVCacheTraits<MT>;
-  static_assert(KV::D_QK == 576);
+  static_assert(KV::D_QK == 576 || KV::D_QK == 512);
   constexpr int H_BLOCKS = (NUM_HEADS + HPB - 1) / HPB;
 
   // Dynamic smem layout (must match decode_dsv3_2_kernel.cuh exactly).
@@ -66,7 +68,7 @@ static bool launch_decode_dsv3_2_impl(const bf16* Q, const uint8_t* KV_cache,
       + N_V_CHUNKS_LAUNCH * HPB * (int)sizeof(float)                      // sm_w_head_sc
       + 2 * HPB * (DSV3_2_BI + 16);                                       // sm_w_fp8 ×2
 
-  auto kernel = sparse_mla_decode_dsv3_2_kernel<MT, NUM_HEADS, TOPK, 64>;
+  auto kernel = sparse_mla_decode_dsv3_2_kernel<MT, NUM_HEADS, TOPK, PAGE_BLOCK_SIZE>;
   DSV3_2_CUDA_CHECK(
       cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, DYN_SMEM_BYTES));
 
@@ -126,47 +128,56 @@ static bool launch_decode_dsv3_2_impl(const bf16* Q, const uint8_t* KV_cache,
 
 // Public surface: V32-family (DSv3.2 / GLM_NSA) decode.
 // Returns false if (num_heads, topk) is outside the dispatch envelope.
-bool launch_sparse_mla_decode_dsv3_2(ModelType mt, int num_heads, int topk, int num_tokens,
-                                     int num_splits, const bf16* Q, const uint8_t* KV_cache,
-                                     const int32_t* indices, bf16* mid_out, float* mid_lse,
-                                     bf16* output, float* out_lse, const int* topk_length,
-                                     const float* attn_sink, int chunks_per_block_override,
-                                     float sm_scale, size_t stride_kv_block, cudaStream_t stream) {
+bool launch_sparse_mla_decode_dsv3_2(ModelType mt, int num_heads, int topk, int page_block_size,
+                                     int num_tokens, int num_splits, const bf16* Q,
+                                     const uint8_t* KV_cache, const int32_t* indices,
+                                     bf16* mid_out, float* mid_lse, bf16* output, float* out_lse,
+                                     const int* topk_length, const float* attn_sink,
+                                     int chunks_per_block_override, float sm_scale,
+                                     size_t stride_kv_block, cudaStream_t stream) {
   if (num_splits <= 0) return false;
-#define DSV3_2_DISPATCH_MT(MT_VALUE, H, K)                                                     \
-  if (num_heads == (H) && topk == (K)) {                                                       \
-    return launch_decode_dsv3_2_impl<MT_VALUE, (H), (K)>(                                      \
+#define DSV3_2_DISPATCH_MT(MT_VALUE, H, K, PBS)                                                \
+  if (num_heads == (H) && topk == (K) && page_block_size == (PBS)) {                           \
+    return launch_decode_dsv3_2_impl<MT_VALUE, (H), (K), (PBS)>(                               \
         Q, KV_cache, indices, mid_out, mid_lse, topk_length, output, out_lse, attn_sink,       \
         num_tokens, num_splits, chunks_per_block_override, sm_scale, stride_kv_block, stream); \
   }
 #define DSV3_2_DISPATCH(H, K)                      \
   do {                                             \
     if (mt == ModelType::DSV3_2) {                 \
-      DSV3_2_DISPATCH_MT(ModelType::DSV3_2, H, K)  \
+      DSV3_2_DISPATCH_MT(ModelType::DSV3_2, H, K, 64)  \
     } else if (mt == ModelType::GLM_NSA) {         \
-      DSV3_2_DISPATCH_MT(ModelType::GLM_NSA, H, K) \
+      DSV3_2_DISPATCH_MT(ModelType::GLM_NSA, H, K, 64) \
+    } else if (mt == ModelType::GLM_NOPE) {        \
+      DSV3_2_DISPATCH_MT(ModelType::GLM_NOPE, H, K, 64) \
     }                                              \
   } while (0);
+#define GLM_NOPE_DISPATCH_2176(H) DSV3_2_DISPATCH_MT(ModelType::GLM_NOPE, H, 2176, 64)
   DSV3_2_DISPATCH(8, 128)
   DSV3_2_DISPATCH(8, 512)
   DSV3_2_DISPATCH(8, 1024)
   DSV3_2_DISPATCH(8, 2048)
+  GLM_NOPE_DISPATCH_2176(8)
   DSV3_2_DISPATCH(16, 128)
   DSV3_2_DISPATCH(16, 512)
   DSV3_2_DISPATCH(16, 1024)
   DSV3_2_DISPATCH(16, 2048)
+  GLM_NOPE_DISPATCH_2176(16)
   DSV3_2_DISPATCH(32, 128)
   DSV3_2_DISPATCH(32, 512)
   DSV3_2_DISPATCH(32, 1024)
   DSV3_2_DISPATCH(32, 2048)
+  GLM_NOPE_DISPATCH_2176(32)
   DSV3_2_DISPATCH(64, 128)
   DSV3_2_DISPATCH(64, 512)
   DSV3_2_DISPATCH(64, 1024)
   DSV3_2_DISPATCH(64, 2048)
+  GLM_NOPE_DISPATCH_2176(64)
   DSV3_2_DISPATCH(128, 128)
   DSV3_2_DISPATCH(128, 512)
   DSV3_2_DISPATCH(128, 1024)
   DSV3_2_DISPATCH(128, 2048)
+#undef GLM_NOPE_DISPATCH_2176
 #undef DSV3_2_DISPATCH
 #undef DSV3_2_DISPATCH_MT
   return false;
