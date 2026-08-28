@@ -14,7 +14,8 @@ MLA 的临时配套分支。上游合并前，vLLM 侧需要搭配这个 FlashIn
 | --- | --- |
 | Upstream base | `737c7ddf1ab380065e4f3546a9e428f1ceadd902` (`Support per-token NVFP4 ReLU2 MoE`) |
 | Integration commit | `b338a943f16d5374dc1df384cfd9ecb19182dce9` (`Preserve the validated GLM-5.3-Flash NoPE kernels`) |
-| Target GPU | NVIDIA RTX PRO 6000 Blackwell Workstation Edition, SM120 |
+| TP8/H8 test commit | `def89fa6` (`test(sm120): guard GLM NoPE eight-head dispatch`) |
+| Target GPU | NVIDIA RTX PRO 6000 Blackwell, SM120 |
 | vLLM pair | `yhfgyyf/vllm-GLM-5.3-Flash-sm120` |
 | Distribution | Source branch / GitHub source archive only. No custom FlashInfer wheel is claimed. |
 
@@ -55,12 +56,17 @@ Clone and install this branch from source. Do not install a public FlashInfer
 wheel when testing this custom path.
 
 ```bash
-git clone --recursive https://github.com/yhfgyyf/flashinfer.git
+git clone --recursive --branch glm53-flash-nope-sm120 \
+  https://github.com/yhfgyyf/flashinfer.git
 cd flashinfer
-git checkout glm53-flash-nope-sm120
-python -m pip install -r requirements.txt
-python -m pip install --upgrade "setuptools>=77" "packaging>=24"
-python -m pip install --no-build-isolation -e . -v
+uv venv --python 3.12 --seed
+source .venv/bin/activate
+UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple \
+  uv pip install -r requirements.txt
+UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple \
+  uv pip install --upgrade "setuptools>=77" "packaging>=24"
+UV_DEFAULT_INDEX=https://mirrors.aliyun.com/pypi/simple \
+  uv pip install --no-build-isolation -e . -v
 ```
 
 If the repository was cloned without submodules:
@@ -79,7 +85,7 @@ export FLASHINFER_JIT_VERBOSE=1
 Import check:
 
 ```bash
-python - <<'PY'
+.venv/bin/python - <<'PY'
 import flashinfer
 from flashinfer.mla._sparse_mla_sm120 import _sparse_mla_sm120_paged_attention
 from flashinfer.mla._sparse_mla_sm120_cache import glm_nope_quantize_and_cache
@@ -110,7 +116,7 @@ It builds the module named `sparse_mla_sm120_glm_nope` from:
 Targeted GLM NoPE SM120 tests:
 
 ```bash
-python -m pytest \
+.venv/bin/python -m pytest \
   tests/attention/test_sparse_mla_sm120.py::test_sparse_mla_sm120_public_api_glm_nope_pbs64_topk2176 \
   tests/attention/test_sparse_mla_sm120.py::test_sparse_mla_sm120_prefill_glm_nope_pbs64_topk2176 \
   -q
@@ -136,7 +142,7 @@ Validation environment:
   `flashinfer-cubin 0.6.17`
 - `FLASHINFER_DISABLE_VERSION_CHECK=1`
 - vLLM `0.27.2rc1.dev53906+precompiled`
-- GPU: NVIDIA RTX PRO 6000 Blackwell Workstation Edition, SM120
+- GPU: NVIDIA RTX PRO 6000 Blackwell, SM120
 
 End-to-end TP8 validation was not run because the available host has 4 GPUs.
 
@@ -148,7 +154,7 @@ repository:
 ```bash
 git clone https://github.com/yhfgyyf/vllm-GLM-5.3-Flash-sm120.git
 cd vllm-GLM-5.3-Flash-sm120
-VLLM_USE_PRECOMPILED=1 python -m pip install -e . --torch-backend=auto
+VLLM_USE_PRECOMPILED=1 uv pip install -e . --torch-backend=auto
 ```
 
 The vLLM repo owns model-side dispatch and serving behavior. This FlashInfer
