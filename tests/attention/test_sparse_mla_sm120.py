@@ -1050,9 +1050,7 @@ def test_sparse_mla_sm120_public_api_glm_nope_partial_topk() -> None:
         0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
     )
     indices[:, topk_len:] = -1
-    topk_length = torch.full(
-        (num_tokens,), topk_len, dtype=torch.int32, device=device
-    )
+    topk_length = torch.full((num_tokens,), topk_len, dtype=torch.int32, device=device)
     attn_sink = torch.randn(num_heads, dtype=torch.float32, device=device)
     sm_scale = d_qk**-0.5
     ref_out, ref_lse = _ref_sparse_attn(
@@ -1090,11 +1088,14 @@ def test_sparse_mla_sm120_public_api_glm_nope_partial_topk() -> None:
     torch.testing.assert_close(out_lse.squeeze(1), ref_lse, atol=5e-2, rtol=5e-2)
 
 
-def test_sparse_mla_sm120_public_api_glm_nope_pbs64_topk2176() -> None:
+@pytest.mark.parametrize("num_heads", [8, 16])
+def test_sparse_mla_sm120_public_api_glm_nope_pbs64_topk2176(
+    num_heads: int,
+) -> None:
     torch.manual_seed(6)
     device = torch.device("cuda")
     d_qk, d_v = 512, 512
-    num_tokens, num_heads, topk = 4, 16, 2176
+    num_tokens, topk = 4, 2176
     topk_len = 2051
     page_block_size = 64
     num_blocks = 20
@@ -1117,9 +1118,7 @@ def test_sparse_mla_sm120_public_api_glm_nope_pbs64_topk2176() -> None:
         0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
     )
     indices[:, topk_len:] = -1
-    topk_length = torch.full(
-        (num_tokens,), topk_len, dtype=torch.int32, device=device
-    )
+    topk_length = torch.full((num_tokens,), topk_len, dtype=torch.int32, device=device)
     sm_scale = d_qk**-0.5
     ref_out, ref_lse = _ref_sparse_attn(
         q, kv_dequant, indices, sm_scale, d_v, topk_length=topk_length
@@ -1235,11 +1234,14 @@ def test_sparse_mla_sm120_prefill_glm_nope_arbitrary_fp32() -> None:
     torch.testing.assert_close(out_lse, ref_lse, atol=5e-2, rtol=5e-2)
 
 
-def test_sparse_mla_sm120_prefill_glm_nope_pbs64_topk2176() -> None:
+@pytest.mark.parametrize("num_heads", [8, 16])
+def test_sparse_mla_sm120_prefill_glm_nope_pbs64_topk2176(
+    num_heads: int,
+) -> None:
     torch.manual_seed(7)
     device = torch.device("cuda")
     d_qk, d_v = 512, 512
-    num_tokens, num_heads, topk = 65, 16, 2176
+    num_tokens, topk = 65, 2176
     topk_len = 2051
     page_block_size = 64
     num_blocks = 20
@@ -1262,9 +1264,7 @@ def test_sparse_mla_sm120_prefill_glm_nope_pbs64_topk2176() -> None:
         0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
     )
     indices[:, topk_len:] = -1
-    topk_length = torch.full(
-        (num_tokens,), topk_len, dtype=torch.int32, device=device
-    )
+    topk_length = torch.full((num_tokens,), topk_len, dtype=torch.int32, device=device)
     sm_scale = d_qk**-0.5
     ref_out, ref_lse = _ref_sparse_attn(
         q, kv_dequant, indices, sm_scale, d_v, topk_length=topk_length
