@@ -58,6 +58,8 @@ wheel when testing this custom path.
 git clone --recursive https://github.com/yhfgyyf/flashinfer.git
 cd flashinfer
 git checkout glm53-flash-nope-sm120
+python -m pip install -r requirements.txt
+python -m pip install --upgrade "setuptools>=77" "packaging>=24"
 python -m pip install --no-build-isolation -e . -v
 ```
 
