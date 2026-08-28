@@ -1,3 +1,10 @@
+> **Custom branch: GLM-5.3-FLASH NoPE sparse MLA for SM120.**
+> This branch carries the GLM-5.3-FLASH NoPE sparse-MLA integration for
+> NVIDIA RTX PRO 6000 / SM120 and is required by
+> `yhfgyyf/vllm-GLM-5.3-Flash-sm120` until the work is upstreamed. See
+> [README_GLM53_SM120.md](README_GLM53_SM120.md) for supported shapes,
+> source-install notes, validation, and release packaging guidance.
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://github.com/flashinfer-ai/web-data/blob/main/logo/FlashInfer-black-background.png?raw=true">
