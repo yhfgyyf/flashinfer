@@ -10,11 +10,19 @@ from flashinfer.mla._sparse_mla_sm120_cache import (
     glm_nope_gather_and_dequantize,
     glm_nope_quantize_and_cache,
 )
-from flashinfer.utils import is_sm12x_supported
+from flashinfer.utils import get_compute_capability, is_sm12x_supported
+
+
+def _is_sparse_mla_test_device_supported() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    device = torch.device("cuda")
+    return is_sm12x_supported(device) or get_compute_capability(device) == (8, 9)
+
 
 requires_sm12x = pytest.mark.skipif(
-    not is_sm12x_supported(torch.device("cuda")),
-    reason="Sparse-MLA SM120 cache helpers require SM12x.",
+    not _is_sparse_mla_test_device_supported(),
+    reason="Sparse MLA cache helpers require SM89 or SM12x.",
 )
 
 
@@ -26,9 +34,9 @@ def _pack_ref(kv: torch.Tensor) -> torch.Tensor:
         scale = (tile.abs().amax(dim=-1).clamp(min=1e-4) / 448.0).to(torch.float32)
         fp8 = (tile / scale[:, None]).clamp(-448, 448).to(torch.float8_e4m3fn)
         result[:, start : start + 128] = fp8.view(torch.uint8)
-        result[:, 512 + tile_idx * 4 : 512 + (tile_idx + 1) * 4] = (
-            scale.view(torch.uint8).reshape(kv.shape[0], 4)
-        )
+        result[:, 512 + tile_idx * 4 : 512 + (tile_idx + 1) * 4] = scale.view(
+            torch.uint8
+        ).reshape(kv.shape[0], 4)
     return result
 
 

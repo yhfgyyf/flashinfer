@@ -213,9 +213,10 @@ void launch_prefill_mg_dual(const bf16* Q, const uint8_t* KV_cache, const int32_
 
 template <ModelType MT, int TOPK, int PAGE_BLOCK_SIZE>
 inline bool dispatch_v32_shape(int num_heads, const bf16* Q, const uint8_t* KV,
-                         const int32_t* indices, const float* attn_sink, bf16* output,
-                         float* out_lse, float sm_scale, int num_tokens, size_t stride_kv_block,
-                         const int* topk_length_ptr, cudaStream_t stream) {
+                               const int32_t* indices, const float* attn_sink, bf16* output,
+                               float* out_lse, float sm_scale, int num_tokens,
+                               size_t stride_kv_block, const int* topk_length_ptr,
+                               cudaStream_t stream) {
   static_assert(KVCacheTraits<MT>::D_QK == 576 || KVCacheTraits<MT>::D_QK == 512);
 
   // NH=8 covers small-TP shards; the SG kernel zero-pads invalid head slots up
@@ -234,9 +235,9 @@ inline bool dispatch_v32_shape(int num_heads, const bf16* Q, const uint8_t* KV,
     return true;
   }
 
-#define DISPATCH_DSV3_2_MG(NH)                                                                     \
-  launch_prefill_mg<MT, ComputeMode::FP8, NH, TOPK, PAGE_BLOCK_SIZE>(                              \
-      Q, KV, indices, attn_sink, output, out_lse, sm_scale, num_tokens, stride_kv_block,           \
+#define DISPATCH_DSV3_2_MG(NH)                                                           \
+  launch_prefill_mg<MT, ComputeMode::FP8, NH, TOPK, PAGE_BLOCK_SIZE>(                    \
+      Q, KV, indices, attn_sink, output, out_lse, sm_scale, num_tokens, stride_kv_block, \
       topk_length_ptr, stream)
 
   switch (num_heads) {
@@ -259,8 +260,7 @@ template <ModelType MT>
 inline bool dispatch_v32(int num_heads, int topk, int page_block_size, const bf16* Q,
                          const uint8_t* KV, const int32_t* indices, const float* attn_sink,
                          bf16* output, float* out_lse, float sm_scale, int num_tokens,
-                         size_t stride_kv_block, const int* topk_length_ptr,
-                         cudaStream_t stream) {
+                         size_t stride_kv_block, const int* topk_length_ptr, cudaStream_t stream) {
   if (topk == 2048 && page_block_size == 64) {
     return dispatch_v32_shape<MT, 2048, 64>(num_heads, Q, KV, indices, attn_sink, output, out_lse,
                                             sm_scale, num_tokens, stride_kv_block, topk_length_ptr,
@@ -297,148 +297,185 @@ inline bool dispatch_v32(int num_heads, int topk, int page_block_size, const bf1
   return false;
 }
 
-inline bool dispatch_dsv4_single(int num_heads, int topk, const bf16* Q, const uint8_t* KV,
-                                 const int32_t* indices, const float* attn_sink, bf16* output,
-                                 float* out_lse, float sm_scale, int num_tokens,
+inline bool dispatch_dsv4_single(int num_heads, int topk, int page_block_size, const bf16* Q,
+                                 const uint8_t* KV, const int32_t* indices, const float* attn_sink,
+                                 bf16* output, float* out_lse, float sm_scale, int num_tokens,
                                  size_t stride_kv_block, const int* topk_length_ptr,
                                  cudaStream_t stream) {
-#define DISPATCH_MG_CM(CM, NH, TK, NHG)                                                  \
-  launch_prefill_mg<ModelType::DSV4, ComputeMode::CM, NH, TK, 64, NHG>(                  \
+#define DISPATCH_MG_CM(CM, NH, TK, PBS, NHG)                                             \
+  launch_prefill_mg<ModelType::DSV4, ComputeMode::CM, NH, TK, PBS, NHG>(                 \
       Q, KV, indices, attn_sink, output, out_lse, sm_scale, num_tokens, stride_kv_block, \
       topk_length_ptr, stream)
 
 // NH=8 and NH=16 share the MG_N_HG_T=1 kernel. NH=8 zero-pads the upper half
 // of the 16-head tile and gates all global Q/sink/output/LSE accesses.
-#define DISPATCH_BY_NH_CM(CM, TK)       \
-  do {                                  \
-    switch (num_heads) {                \
-      case 8:                           \
-        DISPATCH_MG_CM(CM, 8, TK, 1);   \
-        return true;                    \
-      case 16:                          \
-        DISPATCH_MG_CM(CM, 16, TK, 1);  \
-        return true;                    \
-      case 32:                          \
-        DISPATCH_MG_CM(CM, 32, TK, 2);  \
-        return true;                    \
-      case 64:                          \
-        DISPATCH_MG_CM(CM, 64, TK, 2);  \
-        return true;                    \
-      case 128:                         \
-        DISPATCH_MG_CM(CM, 128, TK, 2); \
-        return true;                    \
-      default:                          \
-        return false;                   \
-    }                                   \
+#define DISPATCH_BY_NH_CM(CM, TK, PBS)       \
+  do {                                       \
+    switch (num_heads) {                     \
+      case 8:                                \
+        DISPATCH_MG_CM(CM, 8, TK, PBS, 1);   \
+        return true;                         \
+      case 16:                               \
+        DISPATCH_MG_CM(CM, 16, TK, PBS, 1);  \
+        return true;                         \
+      case 32:                               \
+        DISPATCH_MG_CM(CM, 32, TK, PBS, 2);  \
+        return true;                         \
+      case 64:                               \
+        DISPATCH_MG_CM(CM, 64, TK, PBS, 2);  \
+        return true;                         \
+      case 128:                              \
+        DISPATCH_MG_CM(CM, 128, TK, PBS, 2); \
+        return true;                         \
+      default:                               \
+        return false;                        \
+    }                                        \
+  } while (0)
+
+#define DISPATCH_BY_PBS_CM(CM, TK)    \
+  do {                                \
+    if (page_block_size == 64) {      \
+      DISPATCH_BY_NH_CM(CM, TK, 64);  \
+    }                                 \
+    if (page_block_size == 256) {     \
+      DISPATCH_BY_NH_CM(CM, TK, 256); \
+    }                                 \
+    return false;                     \
   } while (0)
 
   // Small K-loop: BF16 QK skips the FP8 Q-quantize prologue. Larger K
   // amortises FP8's higher Tensor-Core throughput.
   if (topk == 128)
-    DISPATCH_BY_NH_CM(BF16, 128);
+    DISPATCH_BY_PBS_CM(BF16, 128);
   else if (topk == 192)
-    DISPATCH_BY_NH_CM(BF16, 192);
+    DISPATCH_BY_PBS_CM(BF16, 192);
   else if (topk == 256)
-    DISPATCH_BY_NH_CM(BF16, 256);
+    DISPATCH_BY_PBS_CM(BF16, 256);
   else if (topk == 512)
-    DISPATCH_BY_NH_CM(FP8, 512);
+    DISPATCH_BY_PBS_CM(FP8, 512);
   else if (topk == 1024)
-    DISPATCH_BY_NH_CM(FP8, 1024);
+    DISPATCH_BY_PBS_CM(FP8, 1024);
   else if (topk == 2048)
-    DISPATCH_BY_NH_CM(FP8, 2048);
+    DISPATCH_BY_PBS_CM(FP8, 2048);
   else
     return false;
 
+#undef DISPATCH_BY_PBS_CM
 #undef DISPATCH_BY_NH_CM
 #undef DISPATCH_MG_CM
   return false;  // unreachable
 }
 
-inline bool dispatch_dsv4_dual(int num_heads, int topk, int topk_extra, int extra_page_block_size,
-                               const bf16* Q, const uint8_t* KV, const int32_t* indices,
-                               const uint8_t* KV_extra, const int32_t* idx_extra,
-                               const float* attn_sink, bf16* output, float* out_lse, float sm_scale,
-                               int num_tokens, size_t stride_kv_block, size_t stride_kv_block_extra,
+inline bool dispatch_dsv4_dual(int num_heads, int topk, int page_block_size, int topk_extra,
+                               int extra_page_block_size, const bf16* Q, const uint8_t* KV,
+                               const int32_t* indices, const uint8_t* KV_extra,
+                               const int32_t* idx_extra, const float* attn_sink, bf16* output,
+                               float* out_lse, float sm_scale, int num_tokens,
+                               size_t stride_kv_block, size_t stride_kv_block_extra,
                                const int* topk_length_ptr, const int* topk_length_extra_ptr,
                                cudaStream_t stream) {
   if (topk == 128 && topk_length_ptr == nullptr && topk_length_extra_ptr == nullptr &&
       topk_extra % BI == 0 && (extra_page_block_size == 64 || extra_page_block_size == 2)) {
-#define DISPATCH_DUAL_MG_FULLTILE(NH, TK, PBSX, NHG)                                         \
-  launch_prefill_mg_dual_fulltile<ModelType::DSV4, NH, TK, 64, PBSX, NHG>(                   \
+#define DISPATCH_DUAL_MG_FULLTILE(NH, TK, PBS, PBSX, NHG)                                    \
+  launch_prefill_mg_dual_fulltile<ModelType::DSV4, NH, TK, PBS, PBSX, NHG>(                  \
       Q, KV, indices, KV_extra, idx_extra, attn_sink, output, out_lse, sm_scale, num_tokens, \
       topk_extra, stride_kv_block, stride_kv_block_extra, stream)
 
-#define DISPATCH_FULLTILE_BY_NH_PBSX(PBSX)            \
-  do {                                                \
-    switch (num_heads) {                              \
-      case 8:                                         \
-        DISPATCH_DUAL_MG_FULLTILE(8, 128, PBSX, 1);   \
-        return true;                                  \
-      case 16:                                        \
-        DISPATCH_DUAL_MG_FULLTILE(16, 128, PBSX, 1);  \
-        return true;                                  \
-      case 32:                                        \
-        DISPATCH_DUAL_MG_FULLTILE(32, 128, PBSX, 2);  \
-        return true;                                  \
-      case 64:                                        \
-        DISPATCH_DUAL_MG_FULLTILE(64, 128, PBSX, 2);  \
-        return true;                                  \
-      case 128:                                       \
-        DISPATCH_DUAL_MG_FULLTILE(128, 128, PBSX, 2); \
-        return true;                                  \
-      default:                                        \
-        return false;                                 \
-    }                                                 \
+#define DISPATCH_FULLTILE_BY_NH_PBS_PBSX(PBS, PBSX)        \
+  do {                                                     \
+    switch (num_heads) {                                   \
+      case 8:                                              \
+        DISPATCH_DUAL_MG_FULLTILE(8, 128, PBS, PBSX, 1);   \
+        return true;                                       \
+      case 16:                                             \
+        DISPATCH_DUAL_MG_FULLTILE(16, 128, PBS, PBSX, 1);  \
+        return true;                                       \
+      case 32:                                             \
+        DISPATCH_DUAL_MG_FULLTILE(32, 128, PBS, PBSX, 2);  \
+        return true;                                       \
+      case 64:                                             \
+        DISPATCH_DUAL_MG_FULLTILE(64, 128, PBS, PBSX, 2);  \
+        return true;                                       \
+      case 128:                                            \
+        DISPATCH_DUAL_MG_FULLTILE(128, 128, PBS, PBSX, 2); \
+        return true;                                       \
+      default:                                             \
+        return false;                                      \
+    }                                                      \
+  } while (0)
+
+#define DISPATCH_FULLTILE_BY_PBSX(PBSX)            \
+  do {                                             \
+    if (page_block_size == 64) {                   \
+      DISPATCH_FULLTILE_BY_NH_PBS_PBSX(64, PBSX);  \
+    }                                              \
+    if (page_block_size == 256) {                  \
+      DISPATCH_FULLTILE_BY_NH_PBS_PBSX(256, PBSX); \
+    }                                              \
+    return false;                                  \
   } while (0)
 
     if (extra_page_block_size == 64) {
-      DISPATCH_FULLTILE_BY_NH_PBSX(64);
+      DISPATCH_FULLTILE_BY_PBSX(64);
     } else {
-      DISPATCH_FULLTILE_BY_NH_PBSX(2);
+      DISPATCH_FULLTILE_BY_PBSX(2);
     }
-#undef DISPATCH_FULLTILE_BY_NH_PBSX
+#undef DISPATCH_FULLTILE_BY_PBSX
+#undef DISPATCH_FULLTILE_BY_NH_PBS_PBSX
 #undef DISPATCH_DUAL_MG_FULLTILE
   }
 
 // topk_extra is runtime; extra_page_block_size stays template because it
 // changes the KV stride. NH=8/16 use MG_N_HG_T=1; NH=8 is padded internally.
-#define DISPATCH_DUAL_MG_CM(CM, NH, TK, PBSX, NHG)                                                \
-  launch_prefill_mg_dual<ModelType::DSV4, ComputeMode::CM, NH, TK, 64, PBSX, NHG>(                \
+#define DISPATCH_DUAL_MG_CM(CM, NH, TK, PBS, PBSX, NHG)                                           \
+  launch_prefill_mg_dual<ModelType::DSV4, ComputeMode::CM, NH, TK, PBS, PBSX, NHG>(               \
       Q, KV, indices, KV_extra, idx_extra, attn_sink, output, out_lse, sm_scale, num_tokens,      \
       topk_extra, stride_kv_block, stride_kv_block_extra, topk_length_ptr, topk_length_extra_ptr, \
       stream)
 
-#define DISPATCH_BY_NH_PBSX(PBSX)                     \
-  do {                                                \
-    switch (num_heads) {                              \
-      case 8:                                         \
-        DISPATCH_DUAL_MG_CM(BF16, 8, 128, PBSX, 1);   \
-        return true;                                  \
-      case 16:                                        \
-        DISPATCH_DUAL_MG_CM(BF16, 16, 128, PBSX, 1);  \
-        return true;                                  \
-      case 32:                                        \
-        DISPATCH_DUAL_MG_CM(BF16, 32, 128, PBSX, 2);  \
-        return true;                                  \
-      case 64:                                        \
-        DISPATCH_DUAL_MG_CM(BF16, 64, 128, PBSX, 2);  \
-        return true;                                  \
-      case 128:                                       \
-        DISPATCH_DUAL_MG_CM(BF16, 128, 128, PBSX, 2); \
-        return true;                                  \
-      default:                                        \
-        return false;                                 \
-    }                                                 \
+#define DISPATCH_BY_NH_PBS_PBSX(PBS, PBSX)                 \
+  do {                                                     \
+    switch (num_heads) {                                   \
+      case 8:                                              \
+        DISPATCH_DUAL_MG_CM(BF16, 8, 128, PBS, PBSX, 1);   \
+        return true;                                       \
+      case 16:                                             \
+        DISPATCH_DUAL_MG_CM(BF16, 16, 128, PBS, PBSX, 1);  \
+        return true;                                       \
+      case 32:                                             \
+        DISPATCH_DUAL_MG_CM(BF16, 32, 128, PBS, PBSX, 2);  \
+        return true;                                       \
+      case 64:                                             \
+        DISPATCH_DUAL_MG_CM(BF16, 64, 128, PBS, PBSX, 2);  \
+        return true;                                       \
+      case 128:                                            \
+        DISPATCH_DUAL_MG_CM(BF16, 128, 128, PBS, PBSX, 2); \
+        return true;                                       \
+      default:                                             \
+        return false;                                      \
+    }                                                      \
+  } while (0)
+
+#define DISPATCH_BY_PBSX(PBSX)            \
+  do {                                    \
+    if (page_block_size == 64) {          \
+      DISPATCH_BY_NH_PBS_PBSX(64, PBSX);  \
+    }                                     \
+    if (page_block_size == 256) {         \
+      DISPATCH_BY_NH_PBS_PBSX(256, PBSX); \
+    }                                     \
+    return false;                         \
   } while (0)
 
   if (topk != 128) return false;
   if (extra_page_block_size == 64) {
-    DISPATCH_BY_NH_PBSX(64);
+    DISPATCH_BY_PBSX(64);
   } else if (extra_page_block_size == 2) {
-    DISPATCH_BY_NH_PBSX(2);
+    DISPATCH_BY_PBSX(2);
   }
   return false;
-#undef DISPATCH_BY_NH_PBSX
+#undef DISPATCH_BY_PBSX
+#undef DISPATCH_BY_NH_PBS_PBSX
 #undef DISPATCH_DUAL_MG_CM
 }
 
@@ -457,17 +494,17 @@ bool sparse_mla_prefill_dispatch(ModelType mt, int num_heads, int topk, int page
                                  const int* extra_topk_length, cudaStream_t stream) {
   if (extra_KV_cache != nullptr) {
     if (mt != ModelType::DSV4) return false;
-    return dispatch_dsv4_dual(num_heads, topk, topk_extra, extra_page_block_size, Q, KV_cache,
-                              indices, extra_KV_cache, extra_indices, attn_sink, output, out_lse,
-                              sm_scale, num_tokens, stride_kv_block, stride_kv_block_extra,
-                              topk_length, extra_topk_length, stream);
+    return dispatch_dsv4_dual(num_heads, topk, page_block_size, topk_extra, extra_page_block_size,
+                              Q, KV_cache, indices, extra_KV_cache, extra_indices, attn_sink,
+                              output, out_lse, sm_scale, num_tokens, stride_kv_block,
+                              stride_kv_block_extra, topk_length, extra_topk_length, stream);
   }
 
   switch (mt) {
     case ModelType::DSV3_2:
-      return dispatch_v32<ModelType::DSV3_2>(num_heads, topk, page_block_size, Q, KV_cache,
-                                             indices, attn_sink, output, out_lse, sm_scale,
-                                             num_tokens, stride_kv_block, topk_length, stream);
+      return dispatch_v32<ModelType::DSV3_2>(num_heads, topk, page_block_size, Q, KV_cache, indices,
+                                             attn_sink, output, out_lse, sm_scale, num_tokens,
+                                             stride_kv_block, topk_length, stream);
     case ModelType::GLM_NSA:
       return dispatch_v32<ModelType::GLM_NSA>(num_heads, topk, page_block_size, Q, KV_cache,
                                               indices, attn_sink, output, out_lse, sm_scale,
@@ -477,8 +514,9 @@ bool sparse_mla_prefill_dispatch(ModelType mt, int num_heads, int topk, int page
                                                indices, attn_sink, output, out_lse, sm_scale,
                                                num_tokens, stride_kv_block, topk_length, stream);
     case ModelType::DSV4:
-      return dispatch_dsv4_single(num_heads, topk, Q, KV_cache, indices, attn_sink, output, out_lse,
-                                  sm_scale, num_tokens, stride_kv_block, topk_length, stream);
+      return dispatch_dsv4_single(num_heads, topk, page_block_size, Q, KV_cache, indices, attn_sink,
+                                  output, out_lse, sm_scale, num_tokens, stride_kv_block,
+                                  topk_length, stream);
   }
   return false;
 }

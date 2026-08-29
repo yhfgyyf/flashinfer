@@ -345,9 +345,13 @@ def _trtllm_batch_decode_sparse_mla_sm120(
     return_lse: bool,
     kv_scale_format: str,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-    if not is_sm12x_supported(query.device):
+    if not (
+        is_sm12x_supported(query.device)
+        or get_compute_capability(query.device) == (8, 9)
+    ):
         raise ValueError(
-            "SM120 sparse MLA requires SM120a (CUDA >= 12.8) or SM121a (CUDA >= 13.0)"
+            "Packed sparse MLA requires exact SM89, SM120a (CUDA >= 12.8), "
+            "or SM121a (CUDA >= 13.0)"
         )
     if query.ndim != 4:
         raise ValueError(f"Expected query.ndim == 4, got {query.ndim}")
@@ -485,12 +489,8 @@ def _resolve_sm120_sparse_v32_glm_layout(
     qk_rope_head_dim: int,
     kv_scale_format: str,
 ) -> Tuple[int, str]:
-    is_rope64 = (
-        kv_lora_rank == 512 and qk_rope_head_dim == 64 and query.size(-1) == 576
-    )
-    is_nope = (
-        kv_lora_rank == 512 and qk_rope_head_dim == 0 and query.size(-1) == 512
-    )
+    is_rope64 = kv_lora_rank == 512 and qk_rope_head_dim == 64 and query.size(-1) == 576
+    is_nope = kv_lora_rank == 512 and qk_rope_head_dim == 0 and query.size(-1) == 512
     if not (is_rope64 or is_nope):
         raise ValueError(
             "SM120 sparse MLA v32/GLM expects either kv_lora_rank=512, "
@@ -615,9 +615,7 @@ def _trtllm_batch_decode_sparse_mla_v32_sm120(
 
     kv_cache = _check_sm120_sparse_v32_kv_cache(kv_cache, expected_kv_bytes)
     topk_length = _normalize_sm120_sparse_v32_topk_length(
-        sparse_mla_top_k_lens
-        if sparse_mla_top_k_lens is not None
-        else seq_lens,
+        sparse_mla_top_k_lens if sparse_mla_top_k_lens is not None else seq_lens,
         batch_size=batch_size,
         q_len_per_request=q_len_per_request,
         device=query.device,
@@ -1047,14 +1045,16 @@ def _resolve_dsv4_sparse_mla_backend(
     cc = get_compute_capability(device)
     is_sm100_family = cc in ((10, 0), (10, 3))
     is_sm120_family = cc in ((12, 0), (12, 1))
+    is_sm89 = cc == (8, 9)
     if requested_backend == "auto":
-        if is_sm120_family:
+        if is_sm120_family or is_sm89:
             return "sparse"
         if is_sm100_family:
             return "trtllm-gen"
         raise ValueError(
             "trtllm_batch_decode_sparse_mla_dsv4 supports SM100/SM103 via "
-            f"TRTLLM-GEN or SM120/SM121 via sparse backend, got SM{cc[0]}{cc[1]}"
+            "TRTLLM-GEN or SM89/SM120/SM121 via sparse backend, "
+            f"got SM{cc[0]}{cc[1]}"
         )
     if requested_backend not in ("trtllm-gen", "cute-dsl", "sparse"):
         raise ValueError(
@@ -1065,9 +1065,26 @@ def _resolve_dsv4_sparse_mla_backend(
         raise ValueError(
             f"backend={requested_backend!r} requires SM100/SM103, got SM{cc[0]}{cc[1]}"
         )
-    if requested_backend == "sparse" and not is_sm120_family:
-        raise ValueError(f"backend='sparse' requires SM120/SM121, got SM{cc[0]}{cc[1]}")
+    if requested_backend == "sparse" and not (is_sm120_family or is_sm89):
+        raise ValueError(
+            f"backend='sparse' requires SM89/SM120/SM121, got SM{cc[0]}{cc[1]}"
+        )
     return cast(Literal["trtllm-gen", "cute-dsl", "sparse"], requested_backend)
+
+
+def _resolve_mla_backend_for_device(
+    device: torch.device,
+    requested_backend: str,
+    sparse_mla_top_k: int,
+) -> str:
+    if requested_backend != "auto":
+        return requested_backend
+    cc = get_compute_capability(device)
+    if sparse_mla_top_k > 0 and (cc[0] == 12 or cc == (8, 9)):
+        return "sparse"
+    if cc[0] != 10:
+        return "xqa"
+    return requested_backend
 
 
 def _trtllm_batch_decode_sparse_mla_dsv4_sm120(
@@ -1529,11 +1546,11 @@ def trtllm_batch_decode_sparse_mla_dsv4(
     the fixed 128 SWA entries. ``seq_lens`` provides the original KV sequence
     length for the SWA validity window.
 
-    On SM120/SM121, this calls the packed sparse backend. ``swa_kv_cache`` is
+    On SM89/SM120/SM121, this calls the packed sparse backend. ``swa_kv_cache`` is
     the required packed uint8 SWA pool with 584 bytes per token. ``sparse_indices``
     and ``swa_topk_lens`` describe the active SWA segment. To add a compressed
     segment, pass ``compressed_kv_cache`` as another packed uint8 pool and pass
-    ``extra_sparse_indices`` with ``extra_sparse_topk_lens``. The SM120/SM121
+    ``extra_sparse_indices`` with ``extra_sparse_topk_lens``. The packed sparse
     path accepts BF16 query tensors and produces BF16 output.
 
     With ``backend="cute-dsl"`` on SM100/SM103, this calls the DeepSeek V4
@@ -1548,7 +1565,7 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         Dense query input ``[batch_size, q_len_per_request, num_heads, 512]``
         or varlen query input ``[sum_q, num_heads, 512]`` when
         ``cum_seq_lens_q`` is provided. SM100/SM103 accepts BF16 or FP8 E4M3;
-        SM120/SM121 accepts BF16.
+        SM89/SM120/SM121 accepts BF16.
     swa_kv_cache : torch.Tensor
         SWA KV cache. TRTLLM-GEN uses head dim 512; SM120 sparse uses packed
         uint8 head dim 584. Layout follows ``kv_layout``.
@@ -1598,18 +1615,18 @@ def trtllm_batch_decode_sparse_mla_dsv4(
         Whether to enable Programmatic Dependent Launch. Used by the
         TRTLLM-GEN path.
     swa_topk_lens : Optional[torch.Tensor]
-        Active SWA segment lengths, shape ``[sum_q]`` INT32. On SM120/SM121
+        Active SWA segment lengths, shape ``[sum_q]`` INT32. On the packed sparse
         these are sparse-segment lengths. HCA requires them as its per-row
         visible sliding-window lengths in the range 0 through 128.
     extra_sparse_indices : Optional[torch.Tensor]
-        Optional SM120/SM121 compressed segment indices into
+        Optional packed-sparse compressed segment indices into
         ``compressed_kv_cache``.
     extra_sparse_topk_lens : Optional[torch.Tensor]
-        Active compressed segment lengths for SM120/SM121, shape ``[sum_q]``
+        Active packed-sparse compressed segment lengths, shape ``[sum_q]``
         INT32.
     backend : {"auto", "trtllm-gen", "cute-dsl", "sparse"}
         Backend selection. ``"auto"`` preserves the architecture-based default:
-        TRTLLM-GEN on SM100/SM103 and sparse on SM120/SM121. HCA is selected
+        TRTLLM-GEN on SM100/SM103 and sparse on SM89/SM120/SM121. HCA is selected
         only when ``"cute-dsl"`` is requested explicitly.
     hca_swa_indices : Optional[torch.Tensor]
         Absolute SWA token-row indices, shape ``[B * Q, 128]`` INT32. Ring
@@ -1811,7 +1828,7 @@ def trtllm_batch_decode_sparse_mla_dsv4(
     if isinstance(bmm1_scale, torch.Tensor):
         if backend == "sparse":
             raise ValueError(
-                "SM120/SM121 DSv4 sparse MLA expects bmm1_scale to be a float"
+                "SM89/SM120/SM121 DSv4 sparse MLA expects bmm1_scale to be a float"
             )
         if bmm1_scale.dtype != torch.float32:
             raise TypeError("bmm1_scale tensor must have dtype torch.float32")
@@ -1819,7 +1836,7 @@ def trtllm_batch_decode_sparse_mla_dsv4(
     if isinstance(bmm2_scale, torch.Tensor):
         if backend == "sparse":
             raise ValueError(
-                "SM120/SM121 DSv4 sparse MLA expects bmm2_scale to be a float"
+                "SM89/SM120/SM121 DSv4 sparse MLA expects bmm2_scale to be a float"
             )
         if bmm2_scale.dtype != torch.float32:
             raise TypeError("bmm2_scale tensor must have dtype torch.float32")
@@ -1850,7 +1867,7 @@ def trtllm_batch_decode_sparse_mla_dsv4(
     ):
         raise ValueError(
             "swa_topk_lens, extra_sparse_indices, and extra_sparse_topk_lens "
-            "are only supported on SM120/SM121"
+            "are only supported by packed sparse MLA on SM89/SM120/SM121"
         )
     if sparse_topk_lens is None or compressed_kv_cache is None or seq_lens is None:
         raise ValueError(
@@ -2928,11 +2945,12 @@ def trtllm_batch_decode_with_kv_cache_mla(
     causal_seqlens_kv_global: Optional[torch.Tensor] = None,
     use_fp16_softmax: Optional[bool] = None,
 ) -> Union[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
-    r"""Decode MLA with TRTLLM-GEN, CuteDSL, XQA, or SM120/SM121 sparse kernels.
+    r"""Decode MLA with TRTLLM-GEN, CuteDSL, XQA, or packed sparse kernels.
 
     With ``backend="auto"``, SM100/SM103 devices use TRTLLM-GEN for sparse MLA
-    when ``sparse_mla_top_k > 0``. SM120/SM121 devices use the packed sparse
-    backend for ``sparse_mla_top_k > 0`` and XQA for dense decode.
+    when ``sparse_mla_top_k > 0``. SM89/SM120/SM121 devices use the packed
+    sparse backend for ``sparse_mla_top_k > 0``; SM120/SM121 use XQA for dense
+    decode.
 
     Parameters
     ----------
@@ -2942,13 +2960,13 @@ def trtllm_batch_decode_with_kv_cache_mla(
         ``head_dim_qk = kv_lora_rank + qk_rope_head_dim``. When
         ``cum_seq_lens_q`` is provided, TRTLLM-GEN and monolithic CuTeDSL
         instead accept compact ``[total_q, num_heads, head_dim_qk]`` input.
-        For the SM120/SM121 v32/GLM sparse backend, this must be BF16 with
+        For the SM89/SM12x v32/GLM sparse backend, this must be BF16 with
         ``head_dim_qk == 576``.
     kv_cache : torch.Tensor
         For TRTLLM-GEN, CuteDSL, and XQA, the paged KV cache is
         ``[num_pages, page_size, kv_lora_rank + qk_rope_head_dim]`` or
         ``[num_pages, 1, page_size, kv_lora_rank + qk_rope_head_dim]`` and uses
-        the query-compatible dense dtype. For the SM120/SM121 v32/GLM sparse
+        the query-compatible dense dtype. For the SM89/SM12x v32/GLM sparse
         backend, this is a packed uint8 cache with 656 bytes per token, shaped
         ``[num_pages, page_size, 656]`` or ``[num_pages, 1, page_size, 656]``.
     workspace_buffer : torch.Tensor
@@ -2956,10 +2974,10 @@ def trtllm_batch_decode_with_kv_cache_mla(
         by kernels that use semaphore state.
     qk_nope_head_dim : int
         Non-RoPE query dimension. Dense MLA paths commonly use ``128`` or
-        ``64`` depending on model. The SM120/SM121 sparse v32/GLM backend
+        ``64`` depending on model. The SM89/SM12x sparse v32/GLM backend
         ignores this value and validates ``query.shape[-1] == 576`` instead.
     kv_lora_rank : int
-        Latent KV rank. TRTLLM-GEN and SM120/SM121 sparse v32/GLM use ``512``.
+        Latent KV rank. TRTLLM-GEN and SM89/SM12x sparse v32/GLM use ``512``.
     qk_rope_head_dim : int
         RoPE head dimension. Sparse MLA paths use ``64``; the native
         no-RoPE TRTLLM-GEN path (``kv_lora_rank=512``) uses ``0``.
@@ -2969,7 +2987,7 @@ def trtllm_batch_decode_with_kv_cache_mla(
         When ``cum_seq_lens_q`` is provided with sparse MLA, pass compact
         sparse rows in flattened query-token order with shape
         ``[total_q, sparse_mla_top_k]``.
-        For SM120/SM121 sparse v32/GLM, it is the sparse index matrix and must
+        For SM89/SM12x sparse v32/GLM, it is the sparse index matrix and must
         have shape ``[batch_size, q_len_per_request, sparse_mla_top_k]`` with
         int32 physical token indices.
         With ``backend="trtllm-gen"``, the final dimension may use its native
@@ -2978,16 +2996,16 @@ def trtllm_batch_decode_with_kv_cache_mla(
         Per-request physical KV sequence lengths for dense and TRTLLM-GEN
         paths. With DCP these are rank-local lengths and continue to control
         paging, memory bounds, and split-KV. For
-        SM120/SM121 sparse v32/GLM, pass ``[batch_size, q_len_per_request]`` or
+        SM89/SM12x sparse v32/GLM, pass ``[batch_size, q_len_per_request]`` or
         flattened ``[batch_size * q_len_per_request]`` active top-k lengths; if
         ``None``, every column in ``block_tables`` is active.
     max_seq_len : int
         Maximum physical KV sequence length used for dense/TRTLLM-GEN
         scheduling. With DCP this is the maximum rank-local length.
-        Ignored by the SM120/SM121 sparse v32/GLM backend.
+        Ignored by the SM89/SM12x sparse v32/GLM backend.
     sparse_mla_top_k : int
         Enables sparse MLA when greater than zero. On SM100/SM103 this selects
-        the TRTLLM-GEN sparse page-table path. On SM120/SM121 with
+        the TRTLLM-GEN sparse page-table path. On SM89/SM12x with
         ``backend="auto"`` or ``backend="sparse"``, this is the width of the
         packed v32/GLM sparse index matrix. The TRTLLM-GEN backend supports
         dense query input or flattened query input plus ``cum_seq_lens_q``.
@@ -2995,10 +3013,10 @@ def trtllm_batch_decode_with_kv_cache_mla(
         Output tensor. If not provided, it is allocated internally.
     bmm1_scale : Union[float, torch.Tensor]
         Fused scale for MLA BMM1. TRTLLM-GEN accepts a FP32 tensor or float.
-        CuteDSL, XQA, and SM120/SM121 sparse v32/GLM require a float.
+        CuteDSL, XQA, and SM89/SM12x sparse v32/GLM require a float.
     bmm2_scale : Union[float, torch.Tensor]
         Fused scale for MLA BMM2. TRTLLM-GEN accepts a FP32 tensor or float.
-        CuteDSL and XQA require a float. SM120/SM121 sparse v32/GLM requires
+        CuteDSL and XQA require a float. SM89/SM12x sparse v32/GLM requires
         ``1.0``.
     sinks : Optional[List[torch.Tensor]]
         Additional value per head in the denominator of the softmax.
@@ -3020,8 +3038,8 @@ def trtllm_batch_decode_with_kv_cache_mla(
         Implementation backend. Valid values are ``"auto"``, ``"xqa"``,
         ``"trtllm-gen"``, ``"cute-dsl"``, and ``"sparse"``. ``"auto"``
         chooses ``"trtllm-gen"`` for SM100/SM103 sparse MLA and chooses
-        ``"sparse"`` for SM120/SM121 when ``sparse_mla_top_k > 0``; otherwise
-        SM120/SM121 dense decode uses ``"xqa"``.
+        ``"sparse"`` for SM89/SM120/SM121 when ``sparse_mla_top_k > 0``;
+        otherwise SM120/SM121 dense decode uses ``"xqa"``.
         For compact variable Q on SM100/SM103, ``"auto"`` keeps TRTLLM-GEN
         when it supports the call and uses monolithic CuTeDSL for TRT gaps or
         LSE output.
@@ -3232,12 +3250,7 @@ def trtllm_batch_decode_with_kv_cache_mla(
         use_fp16_softmax, "use_fp16_softmax", query.device
     )
 
-    if backend == "auto":
-        cc = get_compute_capability(query.device)
-        if cc[0] == 12 and sparse_mla_top_k > 0:
-            backend = "sparse"
-        elif cc[0] != 10:
-            backend = "xqa"
+    backend = _resolve_mla_backend_for_device(query.device, backend, sparse_mla_top_k)
 
     if backend == "xqa":
         if multi_ctas_kv_counter_buffer is not None:

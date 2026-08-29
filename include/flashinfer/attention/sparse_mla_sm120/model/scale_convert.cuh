@@ -35,7 +35,7 @@
 //
 // UE8M0 = unsigned 8-bit exponent, 0 mantissa bits.
 // Represents powers of 2: value = 2^(ue8m0 - 127).
-// Range: [2^-127, 2^128].
+// Encodings 0..254 represent [2^-127, 2^127]; 255 represents NaN.
 //
 // FlashMLA stores FP32 scales rounded to power-of-2 (via 2^ceil(log2(scale))),
 // so FP32→UE8M0 is exact (just extract the exponent byte).
@@ -66,6 +66,8 @@ __host__ __device__ __forceinline__ uint8_t fp32_to_ue8m0(float v) {
 }
 
 __host__ __device__ __forceinline__ float ue8m0_to_fp32(uint8_t v) {
+  if (v == 0xff) return detail::uint_as_float(0x7fc00000);
+  if (v == 0) return detail::uint_as_float(0x00400000);
   uint32_t bits = static_cast<uint32_t>(v) << 23;
   return detail::uint_as_float(bits);
 }

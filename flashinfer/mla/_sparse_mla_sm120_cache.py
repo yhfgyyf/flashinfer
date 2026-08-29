@@ -106,7 +106,7 @@ def get_sparse_mla_sm120_cache_module():
     return _pack_glm_nope_cache, _gather_glm_nope_cache
 
 
-@supported_compute_capability([120, 121])
+@supported_compute_capability([89, 120, 121])
 def sparse_mla_sm120_pack_glm_nope_cache(
     kv: torch.Tensor,
     slot_mapping: torch.Tensor,
@@ -132,7 +132,7 @@ def sparse_mla_sm120_pack_glm_nope_cache(
     pack(kv, kv_cache, slot_mapping)
 
 
-@supported_compute_capability([120, 121])
+@supported_compute_capability([89, 120, 121])
 def glm_nope_quantize_and_cache(
     kv_c: torch.Tensor,
     kv_cache: torch.Tensor,
@@ -142,7 +142,7 @@ def glm_nope_quantize_and_cache(
     sparse_mla_sm120_pack_glm_nope_cache(kv_c, slot_mapping, kv_cache)
 
 
-@supported_compute_capability([120, 121])
+@supported_compute_capability([89, 120, 121])
 def glm_nope_gather_and_dequantize(
     kv_cache: torch.Tensor,
     dst: torch.Tensor,

@@ -37,11 +37,19 @@ import flashinfer
 from flashinfer.mla._sparse_mla_sm120 import (
     _sparse_mla_sm120_paged_attention as sparse_mla_sm120_paged_attention,
 )
-from flashinfer.utils import is_sm12x_supported
+from flashinfer.utils import get_compute_capability, is_sm12x_supported
+
+
+def _is_sparse_mla_test_device_supported() -> bool:
+    if not torch.cuda.is_available():
+        return False
+    device = torch.device("cuda")
+    return is_sm12x_supported(device) or get_compute_capability(device) == (8, 9)
+
 
 pytestmark = pytest.mark.skipif(
-    not is_sm12x_supported(torch.device("cuda")),
-    reason="Sparse-MLA SM120 requires SM12x.",
+    not _is_sparse_mla_test_device_supported(),
+    reason="Sparse MLA requires SM89 or SM12x.",
 )
 
 
@@ -425,6 +433,67 @@ def test_sparse_mla_sm120_decode_dsv4(
         attn_sink=attn_sink,
         mid_out=mid_out,
         mid_lse=mid_lse,
+    )
+
+    torch.testing.assert_close(output, ref_out, atol=5e-2, rtol=5e-2)
+    torch.testing.assert_close(out_lse, ref_lse, atol=5e-2, rtol=5e-2)
+
+
+@pytest.mark.parametrize("topk", [192, 256])
+@pytest.mark.parametrize("num_tokens", [1, 65])
+def test_sparse_mla_dsv4_pbs256(topk: int, num_tokens: int) -> None:
+    """DSv4 pbs256 dispatch covers both decode and prefill."""
+    torch.manual_seed(7)
+    device = torch.device("cuda")
+    d_qk = d_v = 512
+    num_heads = 8
+    page_block_size = 256
+    num_blocks = 16
+    s_kv = num_blocks * page_block_size
+
+    kv_bf16 = (
+        torch.randn(
+            num_blocks,
+            page_block_size,
+            1,
+            d_qk,
+            device=device,
+            dtype=torch.bfloat16,
+        )
+        / 10.0
+    ).clamp(-1, 1)
+    kv_packed = quantize_kv_dsv4(kv_bf16)
+    kv_dequant = dequantize_kv_dsv4(kv_packed)
+    q = (
+        torch.randn(num_tokens, num_heads, d_qk, device=device, dtype=torch.bfloat16)
+        / 10.0
+    ).clamp(-1, 1)
+    indices = torch.randint(
+        0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
+    )
+    indices[:, topk // 2 :] = -1
+    sm_scale = d_qk**-0.5
+    ref_out, ref_lse = _ref_sparse_attn(q, kv_dequant, indices, sm_scale, d_v)
+    output = torch.zeros(
+        (num_tokens, num_heads, d_v), dtype=torch.bfloat16, device=device
+    )
+    out_lse = torch.zeros((num_tokens, num_heads), dtype=torch.float32, device=device)
+
+    kwargs = {}
+    if num_tokens <= 64:
+        mid_out, mid_lse = _make_decode_scratch(
+            num_tokens, num_heads, topk, d_v, device
+        )
+        kwargs = {"mid_out": mid_out, "mid_lse": mid_lse}
+    sparse_mla_sm120_paged_attention(
+        q,
+        kv_packed,
+        indices,
+        output,
+        out_lse,
+        sm_scale,
+        d_v=d_v,
+        **kwargs,
     )
 
     torch.testing.assert_close(output, ref_out, atol=5e-2, rtol=5e-2)
@@ -1089,8 +1158,9 @@ def test_sparse_mla_sm120_public_api_glm_nope_partial_topk() -> None:
 
 
 @pytest.mark.parametrize("num_heads", [8, 16])
+@pytest.mark.parametrize("backend", ["sparse", "auto"])
 def test_sparse_mla_sm120_public_api_glm_nope_pbs64_topk2176(
-    num_heads: int,
+    num_heads: int, backend: str
 ) -> None:
     torch.manual_seed(6)
     device = torch.device("cuda")
@@ -1138,7 +1208,7 @@ def test_sparse_mla_sm120_public_api_glm_nope_pbs64_topk2176(
         sparse_mla_top_k_lens=topk_length,
         bmm1_scale=sm_scale,
         bmm2_scale=1.0,
-        backend="sparse",
+        backend=backend,
         return_lse=True,
     )
 

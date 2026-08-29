@@ -117,14 +117,16 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 1)
   auto sm = SmemPtrs<MT, CM>::init(smem_raw);
 
   if (threadIdx.x == 0) {
-    mbarrier_init(sm.mbar_kv + 0, 1);
-    mbarrier_init(sm.mbar_kv + 1, 1);
+    mbarrier_init(sm.mbar_kv + 0, SPARSE_MLA_USE_SM89_PRIMS ? IO_THREADS : 1);
+    mbarrier_init(sm.mbar_kv + 1, SPARSE_MLA_USE_SM89_PRIMS ? IO_THREADS : 1);
   }
   bar_sync_t<3, BLOCK_THREADS>();
 
   // ── IO warps ────────────────────────────────────────────────────
   if (wy == 2) {
+#if !SPARSE_MLA_USE_SM89_PRIMS
     asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(32));
+#endif
 
     const int io_tid = threadIdx.x - N_MATH_WARPS * 32;
     const int32_t* idx_base = indices + (size_t)s_i * TOPK;
@@ -159,7 +161,9 @@ __global__ void __launch_bounds__(BLOCK_THREADS, 1)
 
     // ── Math warps ──────────────────────────────────────────────────
   } else {
+#if !SPARSE_MLA_USE_SM89_PRIMS
     asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" ::"n"(232));
+#endif
 
     const int lane = threadIdx.x & 31;
     const int mwarp = warp_rank;
@@ -734,14 +738,16 @@ __device__ __forceinline__ void prefill_mg_impl(
   auto sm = SMG::init(smem_raw);
 
   if (threadIdx.x == 0) {
-    mbarrier_init(sm.mbar_kv(0), 1);
-    mbarrier_init(sm.mbar_kv(1), 1);
+    mbarrier_init(sm.mbar_kv(0), SPARSE_MLA_USE_SM89_PRIMS ? IO_THREADS : 1);
+    mbarrier_init(sm.mbar_kv(1), SPARSE_MLA_USE_SM89_PRIMS ? IO_THREADS : 1);
   }
   bar_sync_t<3, BLOCK_THREADS>();
 
   // ── IO warps ────────────────────────────────────────────────────
   if (wy == 2) {
+#if !SPARSE_MLA_USE_SM89_PRIMS
     asm volatile("setmaxnreg.dec.sync.aligned.u32 %0;\n" ::"n"(32));
+#endif
 
     const int io_tid = threadIdx.x - N_MATH_WARPS * 32;
     const int32_t* idx_base = indices + (size_t)s_i * TOPK;
@@ -837,7 +843,9 @@ __device__ __forceinline__ void prefill_mg_impl(
 
     // ── Math warps ──────────────────────────────────────────────────
   } else {
+#if !SPARSE_MLA_USE_SM89_PRIMS
     asm volatile("setmaxnreg.inc.sync.aligned.u32 %0;\n" ::"n"(232));
+#endif
 
     const int lane = threadIdx.x & 31;
     const int mwarp = warp_rank;
@@ -855,8 +863,8 @@ __device__ __forceinline__ void prefill_mg_impl(
       const bf16* q_base_g =
           Q + (size_t)s_i * NUM_HEADS * KV::D_QK + (size_t)(h_start + g * HPB) * KV::D_QK;
       if constexpr (CM == ComputeMode::BF16) {
-        load_q_bf16_to_smem<MT, MATH_THREADS>(
-            sm.q_nope_bf16(g), sm.q_rope() + g * HPB * KV::D_ROPE, q_base_g, VALID_HPB);
+        load_q_bf16_to_smem<MT, MATH_THREADS>(sm.q_nope_bf16(g), sm.q_rope() + g * HPB * KV::D_ROPE,
+                                              q_base_g, VALID_HPB);
       } else {
         quantize_q_to_smem<MT, MATH_THREADS>(sm.q_nope_fp8(g), sm.q_nope_sc(g),
                                              sm.q_rope() + g * HPB * KV::D_ROPE, q_base_g,
@@ -869,8 +877,7 @@ __device__ __forceinline__ void prefill_mg_impl(
     if constexpr (KV::D_ROPE > 0) {
 #pragma unroll
       for (int g = 0; g < MG_N_HG; g++) {
-        q_rope_regs[g] =
-            preload_q_rope_regs(sm.q_rope() + g * HPB * KV::D_ROPE, lane);
+        q_rope_regs[g] = preload_q_rope_regs(sm.q_rope() + g * HPB * KV::D_ROPE, lane);
       }
     }
 

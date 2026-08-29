@@ -210,7 +210,7 @@ __global__ void __launch_bounds__(DSV3_2_BLOCK_THREADS) sparse_mla_decode_dsv3_2
   if (threadIdx.x == 0) {
 #pragma unroll
     for (int s = 0; s < DSV3_2_KV_BUF_COUNT; ++s) {
-      mbarrier_init(sm.mbar_full(s), 1);
+      mbarrier_init(sm.mbar_full(s), SPARSE_MLA_USE_SM89_PRIMS ? DSV3_2_IO_THREADS : 1);
       mbarrier_init(sm.mbar_empty(s), 1);
     }
   }
@@ -255,6 +255,9 @@ __global__ void __launch_bounds__(DSV3_2_BLOCK_THREADS) sparse_mla_decode_dsv3_2
                           V2_BULK_ROPE_BYTES, sm.mbar_full(buf));
       }
     }
+#if SPARSE_MLA_USE_SM89_PRIMS
+    cp_async_mbarrier_arrive_noinc(sm.mbar_full(buf));
+#endif
   };
 
   if (is_io) {

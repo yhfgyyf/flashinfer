@@ -91,6 +91,9 @@ __device__ __forceinline__ void io_bulk_gather_tile(uint8_t* dst, const int32_t*
     else
       cp_async_bulk_g2s(dst + bi * SMEM_STRIDE, src, COPY_BYTES, mbar);
   }
+#if SPARSE_MLA_USE_SM89_PRIMS
+  cp_async_mbarrier_arrive_noinc(mbar);
+#endif
 }
 
 template <ModelType MT, int PAGE_BLOCK_SIZE>
