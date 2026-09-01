@@ -1157,7 +1157,7 @@ def test_sparse_mla_sm120_public_api_glm_nope_partial_topk() -> None:
     torch.testing.assert_close(out_lse.squeeze(1), ref_lse, atol=5e-2, rtol=5e-2)
 
 
-@pytest.mark.parametrize("num_heads", [8, 16])
+@pytest.mark.parametrize("num_heads", [8, 16, 32])
 @pytest.mark.parametrize("backend", ["sparse", "auto"])
 def test_sparse_mla_sm120_public_api_glm_nope_pbs64_topk2176(
     num_heads: int, backend: str
@@ -1304,7 +1304,7 @@ def test_sparse_mla_sm120_prefill_glm_nope_arbitrary_fp32() -> None:
     torch.testing.assert_close(out_lse, ref_lse, atol=5e-2, rtol=5e-2)
 
 
-@pytest.mark.parametrize("num_heads", [8, 16])
+@pytest.mark.parametrize("num_heads", [8, 16, 32])
 def test_sparse_mla_sm120_prefill_glm_nope_pbs64_topk2176(
     num_heads: int,
 ) -> None:
@@ -1593,18 +1593,33 @@ _DSV4_PREFILL_DUAL_CONFIGS = [
 ]
 
 _DSV4_PREFILL_DUAL_HEADS = [8, 16, 32, 64, 128]
+_DSV4_PREFILL_DUAL_CASES = [
+    (num_heads, 128, extra_topk, extra_pbs)
+    for num_heads in _DSV4_PREFILL_DUAL_HEADS
+    for extra_topk, extra_pbs in _DSV4_PREFILL_DUAL_CONFIGS
+] + [
+    pytest.param(
+        num_heads,
+        512,
+        512,
+        extra_pbs,
+        id=f"vision-h{num_heads}-main512-extra512-pbs{extra_pbs}",
+    )
+    for num_heads in (8, 16, 32)
+    for extra_pbs in (64, 2)
+]
 
 
-@pytest.mark.parametrize("num_heads", _DSV4_PREFILL_DUAL_HEADS)
-@pytest.mark.parametrize("extra_topk,extra_pbs", _DSV4_PREFILL_DUAL_CONFIGS)
+@pytest.mark.parametrize(
+    "num_heads,topk,extra_topk,extra_pbs", _DSV4_PREFILL_DUAL_CASES
+)
 def test_sparse_mla_sm120_prefill_dsv4_dual(
-    num_heads: int, extra_topk: int, extra_pbs: int
+    num_heads: int, topk: int, extra_topk: int, extra_pbs: int
 ) -> None:
     """DSv4 dual-cache prefill."""
     torch.manual_seed(0)
     device = torch.device("cuda")
     d_qk, d_v = 512, 512
-    topk = 128
     main_pbs = 64
     num_tokens = 128
 

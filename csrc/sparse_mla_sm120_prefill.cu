@@ -433,48 +433,53 @@ inline bool dispatch_dsv4_dual(int num_heads, int topk, int page_block_size, int
       topk_extra, stride_kv_block, stride_kv_block_extra, topk_length_ptr, topk_length_extra_ptr, \
       stream)
 
-#define DISPATCH_BY_NH_PBS_PBSX(PBS, PBSX)                 \
-  do {                                                     \
-    switch (num_heads) {                                   \
-      case 8:                                              \
-        DISPATCH_DUAL_MG_CM(BF16, 8, 128, PBS, PBSX, 1);   \
-        return true;                                       \
-      case 16:                                             \
-        DISPATCH_DUAL_MG_CM(BF16, 16, 128, PBS, PBSX, 1);  \
-        return true;                                       \
-      case 32:                                             \
-        DISPATCH_DUAL_MG_CM(BF16, 32, 128, PBS, PBSX, 2);  \
-        return true;                                       \
-      case 64:                                             \
-        DISPATCH_DUAL_MG_CM(BF16, 64, 128, PBS, PBSX, 2);  \
-        return true;                                       \
-      case 128:                                            \
-        DISPATCH_DUAL_MG_CM(BF16, 128, 128, PBS, PBSX, 2); \
-        return true;                                       \
-      default:                                             \
-        return false;                                      \
-    }                                                      \
+#define DISPATCH_BY_NH_PBS_PBSX(CM, TK, PBS, PBSX)      \
+  do {                                                  \
+    switch (num_heads) {                                \
+      case 8:                                           \
+        DISPATCH_DUAL_MG_CM(CM, 8, TK, PBS, PBSX, 1);   \
+        return true;                                    \
+      case 16:                                          \
+        DISPATCH_DUAL_MG_CM(CM, 16, TK, PBS, PBSX, 1);  \
+        return true;                                    \
+      case 32:                                          \
+        DISPATCH_DUAL_MG_CM(CM, 32, TK, PBS, PBSX, 2);  \
+        return true;                                    \
+      case 64:                                          \
+        DISPATCH_DUAL_MG_CM(CM, 64, TK, PBS, PBSX, 2);  \
+        return true;                                    \
+      case 128:                                         \
+        DISPATCH_DUAL_MG_CM(CM, 128, TK, PBS, PBSX, 2); \
+        return true;                                    \
+      default:                                          \
+        return false;                                   \
+    }                                                   \
   } while (0)
 
-#define DISPATCH_BY_PBSX(PBSX)            \
-  do {                                    \
-    if (page_block_size == 64) {          \
-      DISPATCH_BY_NH_PBS_PBSX(64, PBSX);  \
-    }                                     \
-    if (page_block_size == 256) {         \
-      DISPATCH_BY_NH_PBS_PBSX(256, PBSX); \
-    }                                     \
-    return false;                         \
+#define DISPATCH_BY_PBSX_CM(CM, TK, PBSX)         \
+  do {                                            \
+    if (page_block_size == 64) {                  \
+      DISPATCH_BY_NH_PBS_PBSX(CM, TK, 64, PBSX);  \
+    }                                             \
+    if (page_block_size == 256) {                 \
+      DISPATCH_BY_NH_PBS_PBSX(CM, TK, 256, PBSX); \
+    }                                             \
+    return false;                                 \
   } while (0)
 
-  if (topk != 128) return false;
   if (extra_page_block_size == 64) {
-    DISPATCH_BY_PBSX(64);
+    if (topk == 128) DISPATCH_BY_PBSX_CM(BF16, 128, 64);
+    if (topk == 512 && page_block_size == 64) {
+      DISPATCH_BY_NH_PBS_PBSX(FP8, 512, 64, 64);
+    }
   } else if (extra_page_block_size == 2) {
-    DISPATCH_BY_PBSX(2);
+    if (topk == 128) DISPATCH_BY_PBSX_CM(BF16, 128, 2);
+    if (topk == 512 && page_block_size == 64) {
+      DISPATCH_BY_NH_PBS_PBSX(FP8, 512, 64, 2);
+    }
   }
   return false;
-#undef DISPATCH_BY_PBSX
+#undef DISPATCH_BY_PBSX_CM
 #undef DISPATCH_BY_NH_PBS_PBSX
 #undef DISPATCH_DUAL_MG_CM
 }
