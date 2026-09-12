@@ -13,6 +13,18 @@
 # limitations under the License.
 
 from ._core import *  # noqa: F401,F403
+from .deepseek_v41 import (  # noqa: F401
+    DEEPSEEK_V41_GLOBAL_FORMAT,
+    DEEPSEEK_V41_GLOBAL_ROW_BYTES,
+    DEEPSEEK_V41_SWA_FORMAT,
+    DEEPSEEK_V41_SWA_PAGE_SIZE,
+    DEEPSEEK_V41_SWA_ROW_BYTES,
+    deepseek_v41_mixed_sparse_attention,
+    deepseek_v41_mixed_sparse_workspace_size,
+    deepseek_v41_mixed_sparse_workspace_size_upper_bound,
+    deepseek_v41_pack_global_cache,
+    deepseek_v41_pack_swa_cache,
+)
 
 
 _PRIMS_TS_LAZY_EXPORTS = frozenset(

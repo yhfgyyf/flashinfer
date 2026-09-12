@@ -351,6 +351,30 @@ def _make_decode_scratch(
     )
 
 
+def _ref_sparse_attn_chunked(
+    q: torch.Tensor,
+    kv_dequant: torch.Tensor,
+    indices: torch.Tensor,
+    sm_scale: float,
+    topk_length: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Bound the gathered-KV reference workspace for expanded draft batches."""
+    outputs, lses = [], []
+    for start in range(0, q.shape[0], 16):
+        rows = slice(start, start + 16)
+        output, lse = _ref_sparse_attn(
+            q[rows],
+            kv_dequant,
+            indices[rows],
+            sm_scale,
+            512,
+            topk_length=topk_length[rows],
+        )
+        outputs.append(output)
+        lses.append(lse)
+    return torch.cat(outputs), torch.cat(lses)
+
+
 _DSV4_DECODE_CONFIGS = [
     (8, 128),
     (8, 192),
@@ -673,6 +697,72 @@ def test_sparse_mla_sm120_dsv4_public_api(
             bmm1_scale=sm_scale,
             kv_layout=kv_layout,
         )
+
+
+@pytest.mark.parametrize("num_heads", [8, 16, 32])
+@pytest.mark.parametrize("num_tokens", [112, 128, 224, 256])
+def test_sparse_mla_sm120_public_api_dspark_swa_only_pbs256(
+    num_heads: int, num_tokens: int
+) -> None:
+    """SWA-only DSpark prefill supports expanded and graph-padded batches."""
+    torch.manual_seed(8)
+    device = torch.device("cuda")
+    topk, topk_len, page_block_size, num_blocks = 192, 128 + 7, 256, 2
+    s_kv = num_blocks * page_block_size
+    kv_bf16 = (
+        torch.randn(
+            num_blocks, page_block_size, 1, 512, device=device, dtype=torch.bfloat16
+        )
+        / 10.0
+    )
+    kv_bf16[0].sub_(0.5)
+    kv_bf16[1].add_(0.5)
+    kv_packed = quantize_kv_dsv4(kv_bf16)
+    kv_dequant = dequantize_kv_dsv4(kv_packed)
+    q = (
+        torch.randn(num_tokens, num_heads, 512, device=device, dtype=torch.bfloat16)
+        / 10.0
+    )
+    indices = torch.randint(
+        0, s_kv // 2, (num_tokens, topk), device=device, dtype=torch.int32
+    )
+    indices[:, topk_len:] = -1
+    topk_length = torch.full((num_tokens,), topk_len, device=device, dtype=torch.int32)
+    workspace = torch.empty(1 << 20, device=device, dtype=torch.uint8)
+    sm_scale = 512**-0.5
+
+    def run_attention():
+        return flashinfer.mla.trtllm_batch_decode_sparse_mla_dsv4(
+            query=q.unsqueeze(1),
+            swa_kv_cache=kv_packed.transpose(1, 2),
+            workspace_buffer=workspace,
+            sparse_indices=indices,
+            swa_topk_lens=topk_length,
+            bmm1_scale=sm_scale,
+            kv_layout="HND",
+            backend="sparse",
+        )
+
+    ref_out, _ = _ref_sparse_attn_chunked(q, kv_dequant, indices, sm_scale, topk_length)
+    output = run_attention()
+    torch.testing.assert_close(output.squeeze(1), ref_out, atol=5e-2, rtol=5e-2)
+
+    if num_tokens in (112, 224):
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output = run_attention()
+        graph.replay()
+        torch.testing.assert_close(output.squeeze(1), ref_out, atol=5e-2, rtol=5e-2)
+
+        indices[:, :topk_len].add_(s_kv // 2)
+        q.neg_()
+        changed_ref, _ = _ref_sparse_attn_chunked(
+            q, kv_dequant, indices, sm_scale, topk_length
+        )
+        assert (changed_ref - ref_out).abs().max().item() > 0.5
+        graph.replay()
+        torch.testing.assert_close(output.squeeze(1), changed_ref, atol=5e-2, rtol=5e-2)
 
 
 def test_sparse_mla_sm120_decode_dsv4_dual_large_extra_topk() -> None:
@@ -1159,16 +1249,18 @@ def test_sparse_mla_sm120_public_api_glm_nope_partial_topk() -> None:
 
 @pytest.mark.parametrize("num_heads", [8, 16, 32])
 @pytest.mark.parametrize("backend", ["sparse", "auto"])
+@pytest.mark.parametrize("num_tokens", [4, 16, 32, 64, 65, 96, 112, 192, 224])
 def test_sparse_mla_sm120_public_api_glm_nope_pbs64_topk2176(
-    num_heads: int, backend: str
+    num_heads: int, backend: str, num_tokens: int
 ) -> None:
+    """GLM MTP verification and warmup cross the decode/prefill boundary."""
     torch.manual_seed(6)
     device = torch.device("cuda")
-    d_qk, d_v = 512, 512
-    num_tokens, topk = 4, 2176
+    d_qk = 512
+    topk = 2176
     topk_len = 2051
     page_block_size = 64
-    num_blocks = 20
+    num_blocks = 4
     s_kv = num_blocks * page_block_size
 
     kv_bf16 = (
@@ -1177,6 +1269,8 @@ def test_sparse_mla_sm120_public_api_glm_nope_pbs64_topk2176(
         )
         / 10.0
     ).clamp(-1, 1)
+    kv_bf16[: num_blocks // 2].sub_(0.5)
+    kv_bf16[num_blocks // 2 :].add_(0.5)
     kv_packed = quantize_kv_glm_nope(kv_bf16)
     kv_dequant = dequantize_kv_glm_nope(kv_packed)
 
@@ -1185,35 +1279,59 @@ def test_sparse_mla_sm120_public_api_glm_nope_pbs64_topk2176(
         / 10.0
     ).clamp(-1, 1)
     indices = torch.randint(
-        0, s_kv, (num_tokens, topk), device=device, dtype=torch.int32
+        0, s_kv // 2, (num_tokens, topk), device=device, dtype=torch.int32
     )
     indices[:, topk_len:] = -1
     topk_length = torch.full((num_tokens,), topk_len, dtype=torch.int32, device=device)
     sm_scale = d_qk**-0.5
-    ref_out, ref_lse = _ref_sparse_attn(
-        q, kv_dequant, indices, sm_scale, d_v, topk_length=topk_length
+    ref_out, ref_lse = _ref_sparse_attn_chunked(
+        q, kv_dequant, indices, sm_scale, topk_length
     )
+    workspace = torch.empty(80 << 20, dtype=torch.uint8, device=device)
 
-    output, out_lse = flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
-        query=q.unsqueeze(1),
-        kv_cache=kv_packed.transpose(1, 2),
-        workspace_buffer=torch.empty(64 << 20, dtype=torch.uint8, device=device),
-        qk_nope_head_dim=256,
-        kv_lora_rank=512,
-        qk_rope_head_dim=0,
-        block_tables=indices.unsqueeze(1),
-        seq_lens=topk_length,
-        max_seq_len=topk,
-        sparse_mla_top_k=topk,
-        sparse_mla_top_k_lens=topk_length,
-        bmm1_scale=sm_scale,
-        bmm2_scale=1.0,
-        backend=backend,
-        return_lse=True,
-    )
+    def run_attention():
+        return flashinfer.mla.trtllm_batch_decode_with_kv_cache_mla(
+            query=q.unsqueeze(1),
+            kv_cache=kv_packed.transpose(1, 2),
+            workspace_buffer=workspace,
+            qk_nope_head_dim=256,
+            kv_lora_rank=512,
+            qk_rope_head_dim=0,
+            block_tables=indices.unsqueeze(1),
+            seq_lens=topk_length,
+            max_seq_len=topk,
+            sparse_mla_top_k=topk,
+            sparse_mla_top_k_lens=topk_length,
+            bmm1_scale=sm_scale,
+            bmm2_scale=1.0,
+            backend=backend,
+            return_lse=True,
+        )
 
+    output, out_lse = run_attention()
     torch.testing.assert_close(output.squeeze(1), ref_out, atol=5e-2, rtol=5e-2)
     torch.testing.assert_close(out_lse.squeeze(1), ref_lse, atol=5e-2, rtol=5e-2)
+
+    if num_tokens in (96, 192):
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            output, out_lse = run_attention()
+        graph.replay()
+        torch.testing.assert_close(output.squeeze(1), ref_out, atol=5e-2, rtol=5e-2)
+        torch.testing.assert_close(out_lse.squeeze(1), ref_lse, atol=5e-2, rtol=5e-2)
+
+        indices[:, :topk_len].add_(s_kv // 2)
+        q.neg_()
+        changed_ref, changed_lse = _ref_sparse_attn_chunked(
+            q, kv_dequant, indices, sm_scale, topk_length
+        )
+        assert (changed_ref - ref_out).abs().max().item() > 0.5
+        graph.replay()
+        torch.testing.assert_close(output.squeeze(1), changed_ref, atol=5e-2, rtol=5e-2)
+        torch.testing.assert_close(
+            out_lse.squeeze(1), changed_lse, atol=5e-2, rtol=5e-2
+        )
 
 
 def test_sparse_mla_sm120_decode_glm_nope_rejects_rope_layout() -> None:
